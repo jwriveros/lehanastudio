@@ -1,13 +1,23 @@
 "use client";
 
 import React, { useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { Sparkles, Send, Bot, User, Loader2, RefreshCw } from "lucide-react";
+
+interface TokensInfo {
+  entrada: number;
+  salida: number;
+  pensamiento: number;
+  total: number;
+}
 
 interface Message {
   id: string;
   sender: "user" | "ai";
   text: string;
   timestamp: string;
+  tokens?: TokensInfo;
 }
 
 export default function AIChatReportes() {
@@ -15,7 +25,7 @@ export default function AIChatReportes() {
     {
       id: "1",
       sender: "ai",
-      text: "¡Hola! Soy tu asistente de inteligencia artificial para Lehana Studio. Puedes preguntarme sobre tus reservas, ver qué clientes no han vuelto en cierto rango de fechas o consultar cualquier métrica de la tabla de citas.",
+      text: "¡Hola! Soy tu asistente de inteligencia artificial para Lehana Studio. Puedes preguntarme sobre tus reservas, ver qué clientes no han vuelto en cierto rango de fechas o consultar cualquier métrica de la base de datos.",
       timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     },
   ]);
@@ -50,8 +60,9 @@ export default function AIChatReportes() {
       const aiMsg: Message = {
         id: (Date.now() + 1).toString(),
         sender: "ai",
-        text: data.output || "No fue posible procesar la respuesta en este momento.",
+        text: data.output || data.error || "No fue posible procesar la respuesta en este momento.",
         timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        tokens: data.tokens,
       };
 
       setMessages((prev) => [...prev, aiMsg]);
@@ -122,12 +133,69 @@ export default function AIChatReportes() {
                   : "bg-zinc-100 dark:bg-zinc-800/80 text-zinc-800 dark:text-zinc-200 rounded-tl-none border border-zinc-200/50 dark:border-zinc-700/50"
               }`}
             >
-              <p className="whitespace-pre-line leading-relaxed">{msg.text}</p>
+              {msg.sender === "user" ? (
+                <p className="whitespace-pre-line leading-relaxed">{msg.text}</p>
+              ) : (
+                <div className="leading-relaxed space-y-2">
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm]}
+                    components={{
+                      p: ({ children }) => <p className="mb-2 last:mb-0">{children}</p>,
+                      strong: ({ children }) => (
+                        <strong className="font-extrabold text-zinc-950 dark:text-white">
+                          {children}
+                        </strong>
+                      ),
+                      em: ({ children }) => (
+                        <em className="italic text-zinc-600 dark:text-zinc-300">{children}</em>
+                      ),
+                      ul: ({ children }) => (
+                        <ul className="list-disc pl-4 space-y-1 my-1.5">{children}</ul>
+                      ),
+                      ol: ({ children }) => (
+                        <ol className="list-decimal pl-4 space-y-1 my-1.5">{children}</ol>
+                      ),
+                      li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+                      code: ({ children }) => (
+                        <code className="bg-zinc-200/70 dark:bg-zinc-700/70 px-1.5 py-0.5 rounded font-mono text-[11px]">
+                          {children}
+                        </code>
+                      ),
+                      table: ({ children }) => (
+                        <div className="overflow-x-auto my-2 rounded-xl border border-zinc-200 dark:border-zinc-700">
+                          <table className="w-full text-left border-collapse text-[11px]">
+                            {children}
+                          </table>
+                        </div>
+                      ),
+                      th: ({ children }) => (
+                        <th className="bg-zinc-200/60 dark:bg-zinc-700/60 px-2.5 py-1.5 font-bold">
+                          {children}
+                        </th>
+                      ),
+                      td: ({ children }) => (
+                        <td className="border-t border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5">
+                          {children}
+                        </td>
+                      ),
+                    }}
+                  >
+                    {msg.text}
+                  </ReactMarkdown>
+                </div>
+              )}
+
               <span
                 className={`text-[9px] block text-right font-mono ${
                   msg.sender === "user" ? "text-rose-200" : "text-zinc-400"
                 }`}
+                title={
+                  msg.tokens
+                    ? `Entrada: ${msg.tokens.entrada} | Salida: ${msg.tokens.salida} | Razonamiento: ${msg.tokens.pensamiento}`
+                    : undefined
+                }
               >
+                {msg.tokens ? `${msg.tokens.total.toLocaleString()} tokens • ` : ""}
                 {msg.timestamp}
               </span>
             </div>
@@ -137,7 +205,7 @@ export default function AIChatReportes() {
         {loading && (
           <div className="flex items-center gap-2 text-xs font-bold text-zinc-400 italic">
             <Loader2 className="animate-spin text-rose-500" size={16} />
-            <span>Consultando datos de las reservas en n8n...</span>
+            <span>Generando una respuesta...</span>
           </div>
         )}
       </div>
