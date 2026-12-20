@@ -380,7 +380,9 @@ export async function POST(req: Request) {
     decipher.update(forge.util.createBuffer(encryptedPayload));
     decipher.finish();
 
-    const decryptedBody = JSON.parse(forge.util.encodeUtf8(decipher.output.getBytes()));
+    const decryptedBody = JSON.parse(
+      Buffer.from(decipher.output.getBytes(), 'binary').toString('utf8')
+    );
     const { action, screen, data } = decryptedBody;
 
     let responsePayload: any = {};
@@ -639,7 +641,8 @@ export async function POST(req: Request) {
 
     const cipher = forge.cipher.createCipher('AES-GCM', decryptedAesKeyBytes);
     cipher.start({ iv: flippedIv, tagLength: 128 });
-    cipher.update(forge.util.createBuffer(forge.util.encodeUtf8(JSON.stringify(responsePayload))));
+    const utf8Bytes = Buffer.from(JSON.stringify(responsePayload), 'utf8').toString('binary');
+    cipher.update(forge.util.createBuffer(utf8Bytes, 'raw'));
     cipher.finish();
 
     const encryptedResponseBytes = cipher.output.getBytes() + cipher.mode.tag.getBytes();
