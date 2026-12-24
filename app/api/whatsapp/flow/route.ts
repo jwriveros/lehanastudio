@@ -71,10 +71,10 @@ function formatDateWithDay(dateStr: string): string {
   if (parts.length !== 3) return dateStr;
   const [year, month, day] = parts;
   const date = new Date(year, month - 1, day);
-  
+
   const daysEs = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
   const monthsEs = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
-  
+
   const dayName = daysEs[date.getDay()];
   const monthName = monthsEs[date.getMonth()];
   return `${dayName}, ${day} de ${monthName} de ${year}`;
@@ -151,6 +151,29 @@ function normalizeText(str: any): string {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9\s]/g, "")
     .trim();
+}
+
+function repairMojibake(value: string): string {
+  if (!value || !/[ÃÂâ]/.test(value)) return value;
+  try {
+    const repaired = Buffer.from(value, 'latin1').toString('utf8');
+    return repaired.includes('\uFFFD') ? value : repaired;
+  } catch {
+    return value;
+  }
+}
+
+function normalizeUtf8Deep<T>(input: T): T {
+  if (typeof input === 'string') return repairMojibake(input) as T;
+  if (Array.isArray(input)) return input.map((item) => normalizeUtf8Deep(item)) as T;
+  if (input && typeof input === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input)) {
+      out[k] = normalizeUtf8Deep(v);
+    }
+    return out as T;
+  }
+  return input;
 }
 
 async function getAvailableSlots(
@@ -442,21 +465,23 @@ export async function POST(req: Request) {
     decipher.update(forge.util.createBuffer(encryptedPayload));
     decipher.finish();
 
-    const decryptedBody = JSON.parse(forge.util.encodeUtf8(decipher.output.getBytes()));
+    // Descifrado seguro en UTF-8 (una sola declaración de decryptedBody)
+    const decryptedRaw = Buffer.from(decipher.output.getBytes(), 'latin1').toString('utf8');
+    const decryptedBody = normalizeUtf8Deep(JSON.parse(decryptedRaw));
     const { action, screen, data } = decryptedBody;
 
     let responsePayload: any = {};
 
     if (action === 'ping') {
-      responsePayload = { 
+      responsePayload = {
         version: '3.0',
-        data: { status: 'active' } 
+        data: { status: 'active' }
       };
     }
     // 🎯 PASO 1: INIT - Extracción de variables desde flow_token
     else if (action === 'INIT') {
       const rawToken = decryptedBody?.flow_token || data?.flow_token || '';
-      
+
       let clientName = 'N/A';
       let clientPhone = 'N/A';
       let indicativo = '57';
@@ -482,21 +507,13 @@ export async function POST(req: Request) {
                !dbCat.includes('retoque') && !dbCat.includes('refuerzo');
       });
 
-      // 🛠️ Formateo inteligente: Garantiza que el precio NUNCA se corte
       const formatDropdownItem = (s: any) => {
         const precio = Number(s.Precio || s.precio || 0).toLocaleString('es-CO');
         const name = String(s.service_flow || s.Servicio || s.servicio || 'Servicio');
-        
-        // 1. Preparamos el sufijo del precio
-        const priceSuffix = ` • $${precio}`; // Ej: " • $115.000" (11 caracteres)
-        
-        // 2. Calculamos cuánto espacio le queda al nombre (Máximo 30 caracteres en Meta)
-        const maxNameLength = 30 - priceSuffix.length; // Ej: 30 - 11 = 19 caracteres
-        
-        // 3. Truncamos ÚNICAMENTE el nombre si se pasa de ese límite
+        const priceSuffix = ` • $${precio}`;
+        const maxNameLength = 30 - priceSuffix.length;
         const truncatedName = truncateTitle(name, maxNameLength);
-        
-        // 4. Combinamos ambos: "Diseño, Depilació… • $115.000"
+
         return {
           id: String(s.SKU || s.id),
           title: `${truncatedName}${priceSuffix}`
@@ -545,7 +562,7 @@ export async function POST(req: Request) {
       let commonSpecialists: string[] = [];
       matchedServices.forEach((s: any, idx: number) => {
         let list: string[] = [];
-        if (typeof s.especialistas === 'string') {
+        if (typeof s.especialistas === "string") {
           try { list = JSON.parse(s.especialistas); } catch { list = [s.especialistas]; }
         } else if (Array.isArray(s.especialistas)) {
           list = s.especialistas;
@@ -681,9 +698,9 @@ export async function POST(req: Request) {
       const selectedDate = data.selected_date;
 
       const slotsList = await getAvailableSlots(selectedServices, sede, specialist, selectedDate);
-      
-      const finalSlots = slotsList.length > 0 
-        ? slotsList 
+
+      const finalSlots = slotsList.length > 0
+        ? slotsList
         : [{ id: 'NONE', title: truncateTitle('❌ Sin turnos en esta fecha', 30) }];
 
       const countryCodes = [
@@ -697,11 +714,8 @@ export async function POST(req: Request) {
         { id: '58', title: truncateTitle('🇻🇪 VENEZUELA (+58)', 30) },
       ];
 
-      // 🔍 VALIDACIÓN EXACTA DE EXISTENCIA DEL USUARIO
       const rawName = String(data.client_name || 'N/A').trim();
       const rawPhone = String(data.client_phone || 'N/A').trim();
-      
-      // Si el nombre y teléfono NO son 'N/A' ni están vacíos, se considera usuario existente
       const isExistingUser = rawName !== 'N/A' && rawName !== '' && rawPhone !== 'N/A' && rawPhone !== '';
 
       responsePayload = {
@@ -717,7 +731,7 @@ export async function POST(req: Request) {
           client_name: rawName,
           client_phone: rawPhone,
           indicativo: data.indicativo || '57',
-          show_user_inputs: !isExistingUser // Oculta los campos de registro (false) cuando el cliente ya existe
+          show_user_inputs: !isExistingUser
         },
       };
     }
@@ -748,7 +762,6 @@ export async function POST(req: Request) {
           },
         };
       } else {
-        // 🔍 RESUELVE LOS DATOS FINALES DEL CLIENTE
         let finalName = data.client_name;
         if (!finalName || finalName === 'N/A') {
           finalName = data.client_name_input || 'Cliente';
@@ -780,7 +793,7 @@ export async function POST(req: Request) {
           version: '3.0',
           screen: 'SUMMARY_SCREEN',
           data: {
-            summary_text: 
+            summary_text:
             `Por favor confirma los detalles de tu agendamiento:\n\n👤 Nombre: ${finalName}\n📱 Número: ${fullPhone}\n💅 Servicio(s): ${serviceNames || 'Servicios seleccionados'}\n💳 Total: $${totalPrice.toLocaleString('es-CO')} COP\n🌸 Atiende: ${data.selected_specialist}\n📅 Fecha: ${formattedDateDisplay}\n⏰ Hora: ${formatTime12h(data.selected_time)}\n\n📍 Sede: ${infoSede.nombreDisplay}\n🏢 Dirección: ${infoSede.direccion}, ${infoSede.ciudad}\n🗺️ Ubicación en Mapa:\n${infoSede.mapUrl}\n\nPresiona Confirmar y Agendar para reservar tu espacio.`,
             selected_services: selectedServices,
             selected_specialist: data.selected_specialist,
@@ -795,19 +808,24 @@ export async function POST(req: Request) {
       }
     }
     else if (action === 'complete') {
-      responsePayload = { 
+      responsePayload = {
         version: '3.0',
-        screen: 'SUCCESS', 
-        data: { extension_message_response: { params: { status: 'booked' } } } 
+        screen: 'SUCCESS',
+        data: { extension_message_response: { params: { status: 'booked' } } }
       };
     }
 
+    // Cifrado seguro en UTF-8 para Meta Flows (antes de calcular encryptedBase64)
     let flippedIv = '';
-    for (let i = 0; i < ivBytes.length; i++) flippedIv += String.fromCharCode(ivBytes.charCodeAt(i) ^ 0xff);
+    for (let i = 0; i < ivBytes.length; i++) {
+      flippedIv += String.fromCharCode(ivBytes.charCodeAt(i) ^ 0xff);
+    }
 
     const cipher = forge.cipher.createCipher('AES-GCM', decryptedAesKeyBytes);
     cipher.start({ iv: flippedIv, tagLength: 128 });
-    cipher.update(forge.util.createBuffer(forge.util.encodeUtf8(JSON.stringify(responsePayload))));
+    const responseJson = JSON.stringify(normalizeUtf8Deep(responsePayload));
+    const utf8RawBytes = Buffer.from(responseJson, 'utf8').toString('binary');
+    cipher.update(forge.util.createBuffer(utf8RawBytes, 'raw'));
     cipher.finish();
 
     const encryptedResponseBytes = cipher.output.getBytes() + cipher.mode.tag.getBytes();
