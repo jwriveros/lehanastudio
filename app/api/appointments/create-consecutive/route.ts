@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { supabase } from "@/lib/supabaseClient";
+import { supabase, supabaseAdmin } from "@/lib/supabaseClient";
+import { randomUUID } from "crypto";
 
 interface FlowPayload {
   client_name?: string;
@@ -13,16 +14,6 @@ interface FlowPayload {
   flow_token?: string;
 }
 
-// Convierte "HH:MM" o cadenas ISO a minutos transcurridos desde medianoche
-function timeToMinutes(timeStr: string): number {
-  if (!timeStr) return 0;
-  const cleanTime = timeStr.trim().split(" ")[0].split("T").pop() || "";
-  const parts = cleanTime.substring(0, 5).split(":");
-  const hours = parseInt(parts[0], 10) || 0;
-  const minutes = parseInt(parts[1], 10) || 0;
-  return hours * 60 + minutes;
-}
-
 // Convierte minutos acumulados a formato "HH:MM"
 function minutesToTime(totalMinutes: number): string {
   const hours = Math.floor(totalMinutes / 60);
@@ -34,6 +25,7 @@ function minutesToTime(totalMinutes: number): string {
 
 export async function POST(request: NextRequest) {
   try {
+    const db = supabaseAdmin ?? supabase;
     const payload: FlowPayload = await request.json();
 
     const {
@@ -73,7 +65,7 @@ export async function POST(request: NextRequest) {
     }
 
     // 🌸 3. CONSULTAR TABLA DE SERVICIOS EN SUPABASE
-    const { data: dbServices, error: servicesError } = await supabase
+    const { data: dbServices, error: servicesError } = await db
       .from("services")
       .select("*");
 
@@ -122,7 +114,7 @@ export async function POST(request: NextRequest) {
     const startMin = startDateObj.getUTCHours() * 60 + startDateObj.getUTCMinutes();
 
     // 🌸 5. OBTENER ESPECIALISTAS
-    const { data: allSpecialists, error: specError } = await supabase
+    const { data: allSpecialists, error: specError } = await db
       .from("app_users")
       .select("id, name, horario_semanal");
 
@@ -163,9 +155,10 @@ export async function POST(request: NextRequest) {
     const assignedSpecialistName =
       qualifiedSpecialists[0]?.name || allSpecialists?.[0]?.name || "Nary Cabrales";
 
-    // 🌸 6. INSERTAR CITAS CONSECUTIVAS EN SUPABASE
+    // 🌸 6. INSERTAR CITAS CONSECUTIVAS EN SUPABASE CON UN MISMO appointment_id DE GRUPO
     let currentStartMin = startMin;
     const createdAppointments = [];
+    const appointmentGroupId = randomUUID();
 
     // Limpieza de datos de teléfono para las columnas fuente
     const cleanCelular = (phone_number || "").replace(/\D/g, "");
@@ -177,7 +170,7 @@ export async function POST(request: NextRequest) {
       const srvEndMin = currentStartMin + srvDuration;
       const srvEndStr = `${dateStr} ${minutesToTime(srvEndMin)}:00`;
 
-      // 🚨 IMPORTANTE: Se elimina "full_phone" de la inserción ya que es una columna generada automáticamente por Supabase
+      // 🚨 IMPORTANTE: No se incluye "full_phone" porque es columna generada automáticamente en Supabase
       const newAppt = {
         cliente: client_name || "Sin Nombre",
         servicio: srv.Servicio || srv.nombre,
@@ -194,6 +187,7 @@ export async function POST(request: NextRequest) {
         price_final: String(srv.Precio || srv.price || 0),
         descuento: "0",
         estado: "Nueva reserva creada",
+        appointment_id: appointmentGroupId,
         created_by: "FLOW",
         is_primary_client: true,
         primary_client_name: client_name || "Sin Nombre",
@@ -205,7 +199,7 @@ export async function POST(request: NextRequest) {
         interes: "false",
       };
 
-      const { data: inserted, error: insertError } = await supabase
+      const { data: inserted, error: insertError } = await db
         .from("appointments")
         .insert(newAppt)
         .select()
@@ -225,6 +219,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       message: "Citas consecutivas agendadas con éxito.",
+      appointment_group_id: appointmentGroupId,
       assigned_specialist: assignedSpecialistName,
       total_duration_minutes: totalDurationMinutes,
       appointments: createdAppointments,

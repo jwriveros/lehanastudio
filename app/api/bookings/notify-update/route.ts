@@ -7,11 +7,11 @@ export async function POST(request: Request) {
     const {
       appointmentId,
       notifyOnEdit,
-      // Nuevos parámetros opcionales para cuando se actualizan múltiples servicios juntos
+      // Parámetros opcionales cuando se actualizan múltiples servicios juntos
       isMultiple = false,
       totalServicesCount = 1,
-      skipWebhook = false, // Permite actualizar en BD cada fila pero disparar webhook solo 1 vez
-      servicesList = [],   // Array con { servicio, hora, especialista } de todos los servicios
+      skipWebhook = false,
+      servicesList = [],
       firstAppointmentAt,
     } = payload;
 
@@ -38,6 +38,8 @@ export async function POST(request: Request) {
       descuento: payload.descuento,
       price_final: payload.price_final,
       abono: payload.abono,
+      // Sincroniza el código de grupo del día si viene definido
+      appointment_id: payload.appointment_id,
       updated_at: new Date().toISOString(),
     };
 
@@ -84,13 +86,9 @@ export async function POST(request: Request) {
         })
         .toUpperCase();
 
-      // 👈 Combinamos fecha y hora inicial en un solo string legible
       const fechaConHoraEspanol = `${soloFechaEspanol} a las ${horaInicialEspanol}`;
-
-      // Determinamos si es actualización múltiple (> 1 servicio)
       const hasMultipleServices = isMultiple || totalServicesCount > 1 || servicesList.length > 1;
 
-      // Construimos el resumen en una sola línea (requerido por variables HSM de WhatsApp)
       const detalleServicios =
         servicesList.length > 0
           ? servicesList
@@ -111,10 +109,10 @@ export async function POST(request: Request) {
         customerPhone: normalizedPhone,
         status: updatedAppointment.estado,
         servicio: updatedAppointment.servicio,
-        detalleServicios, // 👈 Variable {{3}} para el HSM múltiple
+        detalleServicios,
         totalServicios: Math.max(totalServicesCount, servicesList.length, 1),
         especialista: updatedAppointment.especialista,
-        fecha: fechaConHoraEspanol, // 👈 Ahora envía "lunes, 23 de noviembre de 2026 a las 10:00 AM"
+        fecha: fechaConHoraEspanol,
         hora: horaInicialEspanol,
         sede: updatedAppointment.sede,
         appointmentId: updatedAppointment.id,

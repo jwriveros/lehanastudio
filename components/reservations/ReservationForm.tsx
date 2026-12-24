@@ -16,7 +16,6 @@ import {
   Plus,
   Trash2,
   User,
-  Phone,
   Calendar,
   Clock,
   Building,
@@ -62,15 +61,17 @@ type SpecialistItem = {
 };
 
 type ServiceLine = {
-  id?: number; 
+  id?: number;
+  appointment_id?: string | null;
   servicio: string;
   precio: number;
-  descuento: number;     // Porcentaje de descuento (ej. 0, 10, 15, 20)
-  price_final: number;   // Precio en COP resultante tras aplicar el porcentaje
+  descuento: number;
+  price_final: number;
   abono?: number;
   duracion: string;
   especialista: string;
   appointment_at: string;
+  estado: string; // 👈 Estado individual de cada servicio
 };
 
 type FormState = {
@@ -79,7 +80,7 @@ type FormState = {
   indicativo: string;
   sede: string;
   cantidad: number;
-  estado: string;
+  estado: string; // 👈 Estado masivo ("", si cada servicio tiene un estado distinto)
   lines: ServiceLine[];
 };
 
@@ -92,7 +93,7 @@ interface ReservationFormProps {
 }
 
 /* =========================================================
-   🔹 HELPER: NORMALIZAR INDICATIVO SIN EL SIGNO "+"
+   🔹 HELPERS
 ========================================================= */
 function formatIndicativo(val: any): string {
   if (val === undefined || val === null || val === "") return "57";
@@ -101,14 +102,25 @@ function formatIndicativo(val: any): string {
   return digits || "57";
 }
 
-/* =========================================================
-   🔹 HELPER: CÁLCULO DE PRECIO FINAL BASADO EN PORCENTAJE
-========================================================= */
 function calculatePriceFinal(basePrice: number, discountPercentage: number): number {
   const safeBase = Math.max(0, Number(basePrice) || 0);
   const safePercent = Math.min(100, Math.max(0, Number(discountPercentage) || 0));
   const discountAmount = Math.round((safeBase * safePercent) / 100);
   return Math.max(0, safeBase - discountAmount);
+}
+
+function generateGroupUUID(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `grp-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
+}
+
+// Calcula si todas las líneas comparten el mismo estado o si tienen estados mixtos ("")
+function computeSharedStatus(lines: ServiceLine[]): string {
+  if (!lines || lines.length === 0) return "Nueva reserva creada";
+  const unique = Array.from(new Set(lines.map((l) => (l.estado || "Nueva reserva creada").trim())));
+  return unique.length === 1 ? unique[0] : "";
 }
 
 /* =========================================================
@@ -121,7 +133,7 @@ function CustomSelect({
   placeholder = "Seleccionar...",
   icon: Icon,
   className = "",
-  dropUp = false, // 👈 Se agrega soporte para despliegue superior
+  dropUp = false,
 }: {
   value: string;
   onChange: (val: string) => void;
@@ -211,9 +223,6 @@ function CustomSelect({
   );
 }
 
-/* =========================================================
-   🔹 LISTA COMPLETA DE PAÍSES CON BANDERAS
-========================================================= */
 /* =========================================================
    🔹 LISTA COMPLETA GLOBAL DE PAÍSES Y TERRITORIOS
 ========================================================= */
@@ -583,6 +592,7 @@ const EMPTY_LINE: ServiceLine = {
   duracion: "60",
   especialista: "",
   appointment_at: "",
+  estado: "Nueva reserva creada",
 };
 
 const EMPTY_FORM: FormState = {
@@ -595,7 +605,6 @@ const EMPTY_FORM: FormState = {
   lines: [{ ...EMPTY_LINE }],
 };
 
-/* 👈 Se agregan los dos nuevos estados al listado */
 const ESTADO_OPTIONS = [
   { label: "Nueva reserva creada", value: "Nueva reserva creada", dot: "bg-amber-400" },
   { label: "Cita confirmada", value: "Cita confirmada", dot: "bg-rose-500" },
@@ -612,7 +621,7 @@ const SEDE_OPTIONS = [
 ];
 
 /* =========================================================
-   🔹 HELPERS DE HORA
+   🔹 HELPERS DE HORA Y FECHA
 ========================================================= */
 function toDatetimeLocal(dateValue: any) {
   if (!dateValue) return "";
@@ -638,6 +647,16 @@ function localDateTimeToUTC(localDateTime: string) {
   return `${localDateTime}:00Z`;
 }
 
+function extractDatePart(rawDateStr?: string, fallbackDate?: Date | string): string {
+  if (rawDateStr) {
+    const match = String(rawDateStr).match(/^(\d{4}-\d{2}-\d{2})/);
+    if (match) return match[1];
+  }
+  const d = fallbackDate ? new Date(fallbackDate) : new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 /* =========================================================
    🔹 COMPONENTE PRINCIPAL
 ========================================================= */
@@ -654,6 +673,8 @@ export default function ReservationForm({
   const isEditing = !!appointmentData?.id && appointmentData.id !== "new";
   
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
+  // Guardamos el estado original de cada línea existente para detectar cuáles cambiaron a Pagada o Cancelada
+  const [initialLineStatuses, setInitialLineStatuses] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState(false);
   const [notifyOnEdit, setNotifyOnEdit] = useState(false);
   const [specialists, setSpecialists] = useState<SpecialistItem[]>([]);
@@ -686,10 +707,11 @@ export default function ReservationForm({
     return () => { mounted = false; };
   }, []);
 
-  /* PRECARGAR DATOS CON PORCENTAJE DE DESCUENTO ESTRICTO */
+  /* PRECARGAR DATOS CONSOLIDADOS CON ESTADO POR SERVICIO */
   useEffect(() => {
     if (!appointmentData) {
       setForm(EMPTY_FORM);
+      setInitialLineStatuses({});
       return;
     }
 
@@ -701,9 +723,11 @@ export default function ReservationForm({
         lines: [{
           ...EMPTY_LINE,
           especialista: raw.especialista ?? "",
-          appointment_at: toDatetimeLocal(raw.appointment_at_local ?? appointmentData.start)
+          appointment_at: toDatetimeLocal(raw.appointment_at_local ?? appointmentData.start),
+          estado: "Nueva reserva creada",
         }]
       });
+      setInitialLineStatuses({});
       setNotifyOnEdit(false);
       return;
     }
@@ -718,6 +742,7 @@ export default function ReservationForm({
 
         return {
           id: l.id,
+          appointment_id: l.appointment_id ?? null,
           servicio: l.servicio ?? l.title ?? "",
           precio: baseP,
           descuento: discountPercentage,
@@ -726,42 +751,76 @@ export default function ReservationForm({
           duracion: String(l.duration ?? l.duracion ?? "60"),
           especialista: l.especialista ?? "",
           appointment_at: toDatetimeLocal(l.appointment_at ?? l.appointment_at_local ?? appointmentData.start),
+          estado: (l.estado ?? raw.estado ?? "Nueva reserva creada").trim(),
         };
       };
+
+      const cleanPhone = String(raw.celular ?? appointmentData.celular ?? "").replace(/\D/g, "");
 
       if (associatedServices && associatedServices.length > 0) {
         linesData = associatedServices.map(mapRowToLine);
       } else {
+        const datePart = extractDatePart(raw.appointment_at, appointmentData.start);
+        const startOfDay = `${datePart} 00:00:00`;
+        const endOfDay = `${datePart} 23:59:59`;
         const groupId = raw.appointment_id;
+        const mergedMap = new Map<number, any>();
+
+        if (cleanPhone) {
+          const { data: byPhone } = await supabase
+            .from("appointments")
+            .select("*")
+            .eq("celular", cleanPhone)
+            .gte("appointment_at", startOfDay)
+            .lte("appointment_at", endOfDay)
+            .order("appointment_at", { ascending: true });
+
+          (byPhone || []).forEach((r) => mergedMap.set(Number(r.id), r));
+        }
 
         if (groupId) {
-          const { data, error } = await supabase
+          const { data: byGroup } = await supabase
             .from("appointments")
             .select("*")
             .eq("appointment_id", groupId)
+            .gte("appointment_at", startOfDay)
+            .lte("appointment_at", endOfDay)
             .order("appointment_at", { ascending: true });
 
-          if (!error && data && data.length > 0) {
-            linesData = data.map(mapRowToLine);
-          }
+          (byGroup || []).forEach((r) => mergedMap.set(Number(r.id), r));
+        }
+
+        const mergedList = Array.from(mergedMap.values()).sort((a, b) =>
+          String(a.appointment_at || "").localeCompare(String(b.appointment_at || ""))
+        );
+
+        if (mergedList.length > 0) {
+          linesData = mergedList.map(mapRowToLine);
         }
 
         if (linesData.length === 0) {
           linesData = [mapRowToLine({
             id: Number(appointmentData.id),
+            appointment_id: raw.appointment_id,
             servicio: raw.servicio ?? appointmentData.title ?? "",
             price: raw.price,
             descuento: raw.descuento,
             price_final: raw.price_final,
             duration: raw.duration,
             especialista: raw.especialista,
-            appointment_at: raw.appointment_at ?? raw.appointment_at_local ?? appointmentData.start
+            appointment_at: raw.appointment_at ?? raw.appointment_at_local ?? appointmentData.start,
+            estado: raw.estado ?? "Nueva reserva creada",
           })];
         }
       }
 
-      // EXTRAER E INDICAR EL CÓDIGO REAL DEL PAÍS DESDE CLIENTES
-      const cleanPhone = String(raw.celular ?? appointmentData.celular ?? "").replace(/\D/g, "");
+      // Guardamos el mapa de estados iniciales por ID
+      const statusMap: Record<number, string> = {};
+      linesData.forEach((l) => {
+        if (l.id) statusMap[l.id] = l.estado;
+      });
+      setInitialLineStatuses(statusMap);
+
       let detectedIndicativo = raw.indicador ?? raw.indicativo ?? appointmentData.indicador ?? appointmentData.indicativo;
 
       if ((!detectedIndicativo || detectedIndicativo === "57") && cleanPhone) {
@@ -789,7 +848,7 @@ export default function ReservationForm({
         indicativo: formatIndicativo(detectedIndicativo),
         sede: raw.sede ?? "Marquetalia",
         cantidad: 1,
-        estado: raw.estado ?? "Nueva reserva creada",
+        estado: computeSharedStatus(linesData),
         lines: linesData,
       });
 
@@ -805,11 +864,25 @@ export default function ReservationForm({
     setForm((prev) => ({ ...prev, [key]: value }));
   }, []);
 
-  const updateLine = useCallback((index: number, patch: Partial<ServiceLine>) => {
+  // Cambiar el selector masivo de abajo aplica ese estado a TODAS las líneas de una vez
+  const handleBulkStatusChange = useCallback((newGlobalStatus: string) => {
     setForm((prev) => ({
       ...prev,
-      lines: prev.lines.map((l, i) => i === index ? { ...l, ...patch } : l),
+      estado: newGlobalStatus,
+      lines: prev.lines.map((l) => ({ ...l, estado: newGlobalStatus })),
     }));
+  }, []);
+
+  // Cambiar una línea individual actualiza su propio estado y recalcula si el selector inferior queda unificado o mixto ("")
+  const updateLine = useCallback((index: number, patch: Partial<ServiceLine>) => {
+    setForm((prev) => {
+      const nextLines = prev.lines.map((l, i) => (i === index ? { ...l, ...patch } : l));
+      return {
+        ...prev,
+        estado: computeSharedStatus(nextLines),
+        lines: nextLines,
+      };
+    });
   }, []);
 
   const addLine = () => {
@@ -822,9 +895,20 @@ export default function ReservationForm({
         const nextDate = new Date(currentDate.getTime() + durationMinutes * 60000);
         nextTime = toDatetimeLocal(nextDate);
       }
+      // Si estamos editando una cita existente, el nuevo servicio añadido inicia como "Nueva reserva creada"
+      const defaultNewLineStatus = isEditing
+        ? "Nueva reserva creada"
+        : prev.estado || "Nueva reserva creada";
+
+      const nextLines = [
+        ...prev.lines,
+        { ...EMPTY_LINE, appointment_at: nextTime, estado: defaultNewLineStatus },
+      ];
+
       return {
         ...prev,
-        lines: [...prev.lines, { ...EMPTY_LINE, appointment_at: nextTime }],
+        estado: computeSharedStatus(nextLines),
+        lines: nextLines,
       };
     });
   };
@@ -835,11 +919,16 @@ export default function ReservationForm({
       if (lineToRemove.id) {
         setDeletedLineIds((prevIds) => [...prevIds, lineToRemove.id!]);
       }
-      return prev.lines.length <= 1 
-        ? prev 
-        : { ...prev, lines: prev.lines.filter((_, i) => i !== index) };
+      if (prev.lines.length <= 1) return prev;
+      const nextLines = prev.lines.filter((_, i) => i !== index);
+      return {
+        ...prev,
+        estado: computeSharedStatus(nextLines),
+        lines: nextLines,
+      };
     });
   };
+
   /* 🌸 APLICAR EL BENEFICIO DE FIDELIZACIÓN AL PRIMER SERVICIO */
   const handleApplyLoyaltyDiscount = () => {
     if (!loyaltyBenefit || !loyaltyBenefit.hasReward) return;
@@ -856,7 +945,7 @@ export default function ReservationForm({
     }
   };
 
-  /* CÁLCULO DEL TOTAL ESTIMADO BASADO EN PRICE_FINAL CALCULADO CON PORCENTAJE */
+  /* CÁLCULO DEL TOTAL ESTIMADO */
   const totalEstimado = useMemo(() => {
     const sum = form.lines.reduce((acc, l) => {
       const baseP = Number(l.precio || 0);
@@ -867,7 +956,9 @@ export default function ReservationForm({
     return sum * (Number(form.cantidad) || 1);
   }, [form.lines, form.cantidad]);
 
-  /* 🎯 FUNCIÓN MODIFICADA: PROCESAMIENTO DE GUARDADO CON LÓGICA DE EXCLUSIÓN MUTUA */
+  /* =========================================================
+     🎯 PROCESAMIENTO DE GUARDADO (RESPETANDO ESTADOS INDIVIDUALES Y MASIVOS)
+  ========================================================= */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.cliente.trim() || !form.celular.trim()) { 
@@ -880,77 +971,26 @@ export default function ReservationForm({
       const lines = form.lines.filter((l) => l.servicio.trim());
       const cleanPhone = String(form.celular).replace(/\D/g, "");
       const cleanIndicativo = formatIndicativo(form.indicativo);
-      const mainLine = lines[0] || {};
-      const estadoNormalizado = form.estado.trim();
 
       if (isEditing) {
-        const cleanPhone = String(form.celular).replace(/\D/g, "");
-        const cleanIndicativo = formatIndicativo(form.indicativo);
-
         // 1. Eliminar líneas borradas en el formulario si existen
         if (deletedLineIds.length > 0) {
           await supabase.from("appointments").delete().in("id", deletedLineIds);
         }
 
-        // 🎯 CASO A: Si el estado es "Cita pagada", notifica obligatoriamente vía /api/bookings/mark-as-paid
-        if (estadoNormalizado === "Cita pagada") {
-          const serviceUpdates = lines.map((l) => {
-            const baseP = Number(l.precio || 0);
-            const discountPct = Number(l.descuento || 0);
-            return {
-              id: l.id || appointmentData.id,
-              price: baseP,
-              descuento: discountPct,
-              abono: Number(l.abono || 0),
-              price_final: calculatePriceFinal(baseP, discountPct),
-            };
-          });
-
-          const paidRes = await fetch("/api/bookings/mark-as-paid", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              appointmentId: appointmentData.id,
-              serviceUpdates: serviceUpdates,
-            }),
-          });
-
-          if (!paidRes.ok) {
-            const paidJson = await paidRes.json();
-            throw new Error(paidJson.error || "Error al procesar el pago de la cita.");
-          }
-
-          onSuccess?.();
-          closeReservationDrawer();
-          return; // 👈 Finaliza para no ejecutar otras peticiones HTTP
-        } 
-
-        // 🎯 CASO B: Si el estado es cancelado/inactivo, notifica obligatoriamente vía /api/bookings/cancel
-        if (["Cita cancelada", "No se presentó", "Pago anulado"].includes(estadoNormalizado)) {
-          const cancelRes = await fetch("/api/bookings/cancel", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              appointmentId: appointmentData.id,
-              estado: estadoNormalizado,
-            }),
-          });
-
-          if (!cancelRes.ok) {
-            const cancelJson = await cancelRes.json();
-            throw new Error(cancelJson.error || "Error al procesar la cancelación de la cita.");
-          }
-
-          onSuccess?.();
-          closeReservationDrawer();
-          return; // 👈 Finaliza para no ejecutar otras peticiones HTTP
-        }
-
-        // 🎯 CASO C: EDICIÓN Y ADICIÓN DE NUEVOS SERVICIOS COMO REGISTROS INDEPENDIENTES
-
-        // 🌸 Separar las filas que ya existen en Supabase (tienen id) de las nuevas agregadas (sin id)
         const existingLines = lines.filter((l) => l.id);
         const newLines = lines.filter((l) => !l.id);
+
+        const baseDayPart = extractDatePart(
+          existingLines[0]?.appointment_at || appointmentData?.raw?.appointment_at,
+          appointmentData?.start
+        );
+
+        const existingGroupId =
+          existingLines.find((l) => l.appointment_id)?.appointment_id ||
+          appointmentData?.raw?.appointment_id ||
+          (lines.length > 1 ? generateGroupUUID() : null);
+
         const sortedLines = [...lines].sort((a, b) =>
           String(a.appointment_at || "").localeCompare(String(b.appointment_at || ""))
         );
@@ -958,7 +998,7 @@ export default function ReservationForm({
           ? localDateTimeToUTC(sortedLines[0].appointment_at)
           : "";
 
-        // 🌸 1. Construir el resumen consolidado de TODOS los servicios (existentes + nuevos)
+        // 2. Resumen consolidado para WhatsApp HSM (si notifyOnEdit está activo)
         const servicesList = sortedLines.map((l) => {
           const dateObj = new Date(localDateTimeToUTC(l.appointment_at));
           const horaFormateada = !isNaN(dateObj.getTime())
@@ -982,12 +1022,15 @@ export default function ReservationForm({
         const totalServicesCount = servicesList.length;
         const isMultiple = totalServicesCount > 1;
 
-        // 🌸 2. Insertar primero los nuevos servicios añadidos en Supabase (si existen)
+        // 3. Insertar los nuevos servicios añadidos con su propio estado individual
         if (newLines.length > 0) {
           const newRecordsToInsert = newLines.map((line) => {
             const baseP = Number(line.precio || 0);
             const discountPct = Number(line.descuento || 0);
             const finalP = calculatePriceFinal(baseP, discountPct);
+            const lineDayPart = extractDatePart(line.appointment_at);
+            const groupIdForLine =
+              lineDayPart === baseDayPart ? existingGroupId : generateGroupUUID();
 
             return {
               cliente: form.cliente.trim(),
@@ -997,12 +1040,13 @@ export default function ReservationForm({
               especialista: line.especialista.trim(),
               duration: String(line.duracion || "60"),
               appointment_at: localDateTimeToUTC(line.appointment_at),
-              estado: form.estado,
+              estado: (line.estado || "Nueva reserva creada").trim(),
               sede: form.sede,
               price: baseP,
               descuento: discountPct,
               price_final: finalP,
               abono: Number(line.abono || 0),
+              appointment_id: groupIdForLine,
               created_by: "SISTEMA",
               last_synced_at: new Date().toISOString(),
             };
@@ -1017,7 +1061,7 @@ export default function ReservationForm({
           }
         }
 
-        // 🌸 3. Actualizar cada servicio existente y enviar el HSM una sola vez en el último
+        // 4. Actualizar cada servicio existente respetando su propio line.estado, hora y especialista
         for (let i = 0; i < existingLines.length; i++) {
           const line = existingLines[i];
           const isLastExisting = i === existingLines.length - 1;
@@ -1025,9 +1069,17 @@ export default function ReservationForm({
           const baseP = Number(line.precio || 0);
           const discountPct = Number(line.descuento || 0);
           const finalP = calculatePriceFinal(baseP, discountPct);
+          const lineDayPart = extractDatePart(line.appointment_at);
+          const groupIdForExisting =
+            lineDayPart === baseDayPart
+              ? existingGroupId
+              : line.appointment_id && line.appointment_id !== existingGroupId
+              ? line.appointment_id
+              : generateGroupUUID();
 
           const updatePayload = {
             appointmentId: line.id,
+            appointment_id: groupIdForExisting,
             cliente: form.cliente.trim(),
             celular: cleanPhone,
             indicativo: cleanIndicativo,
@@ -1035,19 +1087,18 @@ export default function ReservationForm({
             especialista: line.especialista.trim(),
             duration: String(line.duracion || "60"),
             appointment_at: localDateTimeToUTC(line.appointment_at),
-            estado: form.estado,
+            estado: (line.estado || "Nueva reserva creada").trim(),
             sede: form.sede,
             price: baseP,
             descuento: discountPct,
             price_final: finalP,
             abono: Number(line.abono || 0),
             notifyOnEdit: notifyOnEdit,
-            // Parámetros para consolidar el HSM múltiple
             isMultiple,
             totalServicesCount,
             servicesList,
             firstAppointmentAt,
-            skipWebhook: !isLastExisting, // Solo el último dispara el mensaje de WhatsApp
+            skipWebhook: !isLastExisting,
           };
 
           const res = await fetch("/api/bookings/notify-update", {
@@ -1066,39 +1117,53 @@ export default function ReservationForm({
           }
         }
 
-        // 🌸 2. Insertar los nuevos servicios añadidos como filas totalmente nuevas en appointments
-        if (newLines.length > 0) {
-          const newRecordsToInsert = newLines.map((line) => {
-            const baseP = Number(line.precio || 0);
-            const discountPct = Number(line.descuento || 0);
-            const finalP = calculatePriceFinal(baseP, discountPct);
+        // 5. Si alguna línea existente CAMBIÓ recién a "Cita pagada", disparamos mark-as-paid solo para esas líneas
+        const newlyPaidLines = existingLines.filter(
+          (l) =>
+            l.id &&
+            l.estado.trim() === "Cita pagada" &&
+            initialLineStatuses[l.id] !== "Cita pagada"
+        );
 
-            return {
-              cliente: form.cliente.trim(),
-              celular: cleanPhone, // Vínculo principal con el cliente
-              indicativo: cleanIndicativo,
-              servicio: line.servicio.trim(),
-              especialista: line.especialista.trim(),
-              duration: String(line.duracion || "60"),
-              appointment_at: localDateTimeToUTC(line.appointment_at),
-              estado: form.estado,
-              sede: form.sede,
-              price: baseP,
-              descuento: discountPct,
-              price_final: finalP,
-              abono: Number(line.abono || 0),
-              created_by: "SISTEMA",
-              last_synced_at: new Date().toISOString(),
-            };
+        if (newlyPaidLines.length > 0) {
+          await fetch("/api/bookings/mark-as-paid", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              appointmentId: newlyPaidLines[0].id,
+              serviceUpdates: newlyPaidLines.map((l) => {
+                const baseP = Number(l.precio || 0);
+                const discountPct = Number(l.descuento || 0);
+                return {
+                  id: l.id,
+                  price: baseP,
+                  descuento: discountPct,
+                  abono: Number(l.abono || 0),
+                  price_final: calculatePriceFinal(baseP, discountPct),
+                };
+              }),
+            }),
           });
+        }
 
-          const { error: insertError } = await supabase
-            .from("appointments")
-            .insert(newRecordsToInsert);
+        // 6. Si alguna línea existente CAMBIÓ recién a estado de cancelación/inasistencia, disparamos cancel solo para esas líneas
+        const newlyCancelledLines = existingLines.filter(
+          (l) =>
+            l.id &&
+            ["Cita cancelada", "No se presentó", "Pago anulado"].includes(l.estado.trim()) &&
+            initialLineStatuses[l.id] !== l.estado.trim()
+        );
 
-          if (insertError) {
-            throw new Error(`Error al registrar el nuevo servicio: ${insertError.message}`);
-          }
+        if (newlyCancelledLines.length > 0) {
+          await fetch("/api/bookings/cancel", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              appointmentId: newlyCancelledLines[0].id,
+              appointmentIds: newlyCancelledLines.map((l) => l.id),
+              estado: newlyCancelledLines[0].estado.trim(),
+            }),
+          });
         }
 
         onSuccess?.();
@@ -1106,7 +1171,7 @@ export default function ReservationForm({
         return;
       }
 
-      // 4. Lógica para la creación de una nueva reserva
+      // 7. Creación de nueva reserva desde cero
       const payload = {
         action: "CREATE",
         cliente: form.cliente.trim(),
@@ -1126,6 +1191,7 @@ export default function ReservationForm({
             descuento: discountPct,
             price_final: calculatePriceFinal(baseP, discountPct),
             appointment_at: localDateTimeToUTC(l.appointment_at),
+            estado: l.estado || form.estado || "Nueva reserva creada",
           };
         }),
       };
@@ -1170,8 +1236,6 @@ export default function ReservationForm({
       {showDetails && form.celular && (
         <div className="absolute left-0 top-0 z-40 h-full w-full sm:w-[450px] border-r border-zinc-200/80 dark:border-zinc-800 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md overflow-y-auto animate-in slide-in-from-left duration-300 flex flex-col shadow-2xl custom-scrollbar">
           <div className="sticky top-0 z-20 bg-white/90 p-4 backdrop-blur-md dark:bg-zinc-900/90 border-b border-zinc-100 dark:border-zinc-800 flex items-center justify-between gap-2">
-            
-            {/* 🎯 BOTÓN DE REGRESO PARA MÓVIL */}
             <button
               type="button"
               onClick={() => setShowDetails(false)}
@@ -1210,7 +1274,6 @@ export default function ReservationForm({
       {/* PANEL DERECHO: FORMULARIO (ANCHO COMPLETO) */}
       <div className="flex-1 flex flex-col h-full overflow-hidden relative w-full">
         
-        {/* 🎯 BOTÓN FLOTANTE ROSADO VISIBLE SIEMPRE QUE HAYA TELÉFONO */}
         {form.celular && (
           <button
             type="button"
@@ -1270,7 +1333,6 @@ export default function ReservationForm({
                         celular: cleanPhone,
                         indicativo: formatIndicativo(i.indicador),
                       }));
-                      // 🌸 Notifica a ReservationDrawer para buscar beneficios en tiempo real
                       if (cleanPhone && onPhoneChange) {
                         onPhoneChange(cleanPhone);
                       }
@@ -1280,38 +1342,35 @@ export default function ReservationForm({
                 </div>
               </div>
 
-              {/* 🌸 CAMPO DE TELÉFONO MÓVIL ESTILIZADO Y CORREGIDO */}
-<div className="space-y-1">
-  <label htmlFor="celular" className="text-[9px] font-black uppercase tracking-wider text-zinc-400">
-    Teléfono Móvil
-  </label>
-  
-  <div className="relative flex items-center rounded-2xl border border-zinc-200/80 bg-white dark:border-zinc-800 dark:bg-zinc-950 shadow-2xs focus-within:border-rose-400 focus-within:ring-2 focus-within:ring-rose-400/10 transition-all">
-    {/* Selector de país con bandera SVG */}
-    <CountrySelect
-      value={form.indicativo}
-      onChange={(val) => updateField("indicativo", val)}
-    />
+              <div className="space-y-1">
+                <label htmlFor="celular" className="text-[9px] font-black uppercase tracking-wider text-zinc-400">
+                  Teléfono Móvil
+                </label>
+                
+                <div className="relative flex items-center rounded-2xl border border-zinc-200/80 bg-white dark:border-zinc-800 dark:bg-zinc-950 shadow-2xs focus-within:border-rose-400 focus-within:ring-2 focus-within:ring-rose-400/10 transition-all">
+                  <CountrySelect
+                    value={form.indicativo}
+                    onChange={(val) => updateField("indicativo", val)}
+                  />
 
-    {/* Input de número libre y alineado */}
-    <div className="relative flex-1">
-      <input
-        id="celular"
-        type="tel"
-        value={form.celular}
-        onChange={(e) => {
-          const clean = e.target.value.replace(/\D/g, "");
-          updateField("celular", clean);
-          if (clean.length >= 7 && onPhoneChange) {
-            onPhoneChange(clean);
-          }
-        }}
-        className="w-full bg-transparent py-2.5 px-3 text-xs font-bold text-zinc-900 dark:text-zinc-100 outline-none placeholder:text-zinc-400 tracking-wide"
-        placeholder="300 123 4567"
-      />
-    </div>
-  </div>
-</div>
+                  <div className="relative flex-1">
+                    <input
+                      id="celular"
+                      type="tel"
+                      value={form.celular}
+                      onChange={(e) => {
+                        const clean = e.target.value.replace(/\D/g, "");
+                        updateField("celular", clean);
+                        if (clean.length >= 7 && onPhoneChange) {
+                          onPhoneChange(clean);
+                        }
+                      }}
+                      className="w-full bg-transparent py-2.5 px-3 text-xs font-bold text-zinc-900 dark:text-zinc-100 outline-none placeholder:text-zinc-400 tracking-wide"
+                      placeholder="300 123 4567"
+                    />
+                  </div>
+                </div>
+              </div>
             </section>
 
             {/* 🌸 TARJETA INTERACTIVA DE BENEFICIO DE FIDELIZACIÓN */}
@@ -1373,7 +1432,7 @@ export default function ReservationForm({
                   const computedFinalPrice = calculatePriceFinal(baseP, discountPct);
 
                   return (
-                    <div key={index} className="relative rounded-3xl bg-white p-4 sm:p-5 shadow-2xs border border-zinc-200/80 dark:border-zinc-800 dark:bg-zinc-900/90 space-y-3.5">
+                    <div key={line.id ?? `new-${index}`} className="relative rounded-3xl bg-white p-4 sm:p-5 shadow-2xs border border-zinc-200/80 dark:border-zinc-800 dark:bg-zinc-900/90 space-y-3.5">
                       {form.lines.length > 1 && (
                         <button
                           type="button"
@@ -1384,38 +1443,55 @@ export default function ReservationForm({
                         </button>
                       )}
 
-                      {/* BUSCAR SERVICIO */}
-                      <AutocompleteInput<ServiceItem>
-                        label={form.lines.length > 1 ? `Servicio ${index + 1}` : "Buscar servicio..."}
-                        placeholder="Escribe para buscar un servicio..."
-                        apiEndpoint="/api/autocomplete/services"
-                        initialValue={line.servicio}
-                        getValue={(i) => i.Servicio ?? ""}
-                        getKey={(i) => i.SKU}
-                        renderItem={(i) => (
-                          <div className="flex flex-col">
-                            <span className="font-bold text-xs text-zinc-900 dark:text-zinc-100">{i.Servicio}</span>
-                            <span className="text-[10px] text-zinc-400 font-semibold">${Number(i.Precio ?? 0).toLocaleString("es-CO")} • {i.duracion} min</span>
+                      {/* BUSCAR SERVICIO Y ESTADO INDIVIDUAL (CUANDO HAY MÚLTIPLES SERVICIOS) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                        <div className={form.lines.length > 1 ? "sm:col-span-7" : "sm:col-span-12"}>
+                          <AutocompleteInput<ServiceItem>
+                            label={form.lines.length > 1 ? `Servicio ${index + 1}` : "Buscar servicio..."}
+                            placeholder="Escribe para buscar un servicio..."
+                            apiEndpoint="/api/autocomplete/services"
+                            initialValue={line.servicio}
+                            getValue={(i) => i.Servicio ?? ""}
+                            getKey={(i) => i.SKU}
+                            renderItem={(i) => (
+                              <div className="flex flex-col">
+                                <span className="font-bold text-xs text-zinc-900 dark:text-zinc-100">{i.Servicio}</span>
+                                <span className="text-[10px] text-zinc-400 font-semibold">${Number(i.Precio ?? 0).toLocaleString("es-CO")} • {i.duracion} min</span>
+                              </div>
+                            )}
+                            onSelect={(i) => {
+                              const newBase = Number(i.Precio ?? 0);
+                              const currentPct = Number(line.descuento || 0);
+                              const calculatedFinal = calculatePriceFinal(newBase, currentPct);
+                              updateLine(index, {
+                                servicio: i.Servicio ?? "",
+                                precio: newBase,
+                                descuento: currentPct,
+                                price_final: calculatedFinal,
+                                duracion: String(i.duracion ?? "60"),
+                              });
+                            }}
+                            inputClassName="w-full rounded-2xl border border-zinc-200/80 bg-white py-2 px-3 text-[11px] font-bold text-zinc-900 shadow-2xs focus:border-rose-300 focus:outline-none focus:ring-2 focus:ring-rose-400/20 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                          />
+                        </div>
+
+                        {/* SELECTOR DE ESTADO INDIVIDUAL POR SERVICIO */}
+                        {form.lines.length > 1 && (
+                          <div className="sm:col-span-5 space-y-1">
+                            <label className="text-[9px] font-black uppercase tracking-wider text-zinc-400">
+                              Estado del Servicio
+                            </label>
+                            <CustomSelect
+                              value={line.estado}
+                              onChange={(val: string) => updateLine(index, { estado: val })}
+                              options={ESTADO_OPTIONS}
+                            />
                           </div>
                         )}
-                        onSelect={(i) => {
-                          const newBase = Number(i.Precio ?? 0);
-                          const currentPct = Number(line.descuento || 0);
-                          const calculatedFinal = calculatePriceFinal(newBase, currentPct);
-                          updateLine(index, {
-                            servicio: i.Servicio ?? "",
-                            precio: newBase,
-                            descuento: currentPct,
-                            price_final: calculatedFinal,
-                            duracion: String(i.duracion ?? "60"),
-                          });
-                        }}
-                        inputClassName="w-full rounded-2xl border border-zinc-200/80 bg-white py-2 px-3 text-[11px] font-bold text-zinc-900 shadow-2xs focus:border-rose-300 focus:outline-none focus:ring-2 focus:ring-rose-400/20 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-                      />
+                      </div>
 
                       {/* SELECTOR DE ESPECIALISTA Y FECHA/HORA */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        
                         <div className="space-y-1">
                           <label className="text-[9px] font-black uppercase tracking-wider text-zinc-400">Especialista</label>
                           <CustomSelect
@@ -1439,13 +1515,10 @@ export default function ReservationForm({
                             />
                           </div>
                         </div>
-
                       </div>
 
                       {/* DURACIÓN, PRECIO BASE, DESCUENTO (%), PRECIO FINAL Y ABONO */}
                       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-0.5">
-                        
-                        {/* Duración */}
                         <div className="space-y-1">
                           <label className="text-[9px] font-black uppercase tracking-wider text-zinc-400">Duración (m)</label>
                           <div className="group relative">
@@ -1460,7 +1533,6 @@ export default function ReservationForm({
                           </div>
                         </div>
 
-                        {/* Precio Base */}
                         <div className="space-y-1">
                           <label className="text-[9px] font-black uppercase tracking-wider text-zinc-400">Precio Base</label>
                           <div className="group relative">
@@ -1482,7 +1554,6 @@ export default function ReservationForm({
                           </div>
                         </div>
 
-                        {/* Descuento Exclusivo en Porcentaje (%) */}
                         <div className="space-y-1">
                           <label className="text-[9px] font-black uppercase tracking-wider text-rose-500">Descuento (%)</label>
                           <div className="group relative">
@@ -1507,7 +1578,6 @@ export default function ReservationForm({
                           </div>
                         </div>
 
-                        {/* Precio Final (Calculado dinámicamente) */}
                         <div className="space-y-1">
                           <label className="text-[9px] font-black uppercase tracking-wider text-emerald-500">Precio Final</label>
                           <div className="group relative">
@@ -1521,7 +1591,6 @@ export default function ReservationForm({
                           </div>
                         </div>
 
-                        {/* Abono */}
                         <div className="space-y-1 col-span-2 sm:col-span-1">
                           <label className="text-[9px] font-black uppercase tracking-wider text-emerald-500">Abono</label>
                           <div className="group relative">
@@ -1543,7 +1612,7 @@ export default function ReservationForm({
               </div>
             </section>
 
-            {/* 🌸 SECCIÓN 3: CONFIGURACIÓN CON SELECTORES PERSONALIZADOS */}
+            {/* 🌸 SECCIÓN 3: CONFIGURACIÓN GENERAL (INCLUYE CAMBIO DE ESTADO MASIVO PARA TODOS LOS SERVICIOS) */}
             <section className="space-y-3.5 rounded-3xl bg-white p-4 sm:p-5 shadow-2xs border border-zinc-200/80 dark:border-zinc-800 dark:bg-zinc-900/90">
               <h3 className="text-xs font-extrabold uppercase tracking-wider text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
                 <Tag size={15} className="text-rose-500" />
@@ -1551,14 +1620,18 @@ export default function ReservationForm({
               </h3>
               
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                
                 <div className="space-y-1">
-                  <label className="text-[9px] font-black uppercase tracking-wider text-zinc-400">Estado de la Cita</label>
+                  <label className="text-[9px] font-black uppercase tracking-wider text-zinc-400">
+                    {form.lines.length > 1
+                      ? "Estado General (Aplicar a todas)"
+                      : "Estado de la Cita"}
+                  </label>
                   <CustomSelect
                     value={form.estado}
-                    onChange={(val: string) => updateField("estado", val)}
+                    onChange={(val: string) => handleBulkStatusChange(val)}
                     options={ESTADO_OPTIONS}
-                    dropUp={true} // 👈 Despliega hacia arriba
+                    placeholder="Estados individuales (Cambiar todas...)"
+                    dropUp={true}
                   />
                 </div>
 
@@ -1569,10 +1642,9 @@ export default function ReservationForm({
                     onChange={(val: string) => updateField("sede", val)}
                     options={SEDE_OPTIONS}
                     icon={Building}
-                    dropUp={true} // 👈 Despliega hacia arriba
+                    dropUp={true}
                   />
                 </div>
-
               </div>
             </section>
           </div>
