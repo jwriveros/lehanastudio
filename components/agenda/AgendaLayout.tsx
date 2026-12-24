@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabaseClient";
 
 import AgendaShell from "./AgendaShell";
-import { AgendaHeader } from "./AgendaHeader";
+import { AgendaHeader, type SpecialistQuickItem } from "./AgendaHeader";
 
 import WeeklyAgendaGrid from "./WeeklyAgendaGrid";
 import MonthlyAgendaGrid from "./MonthlyAgendaGrid";
@@ -71,12 +71,20 @@ export default function AgendaLayout() {
     getBlockForDate(normalizeLocalDate(new Date()))
   );
 
-  const calendarRef = useRef<any>(null);  
+  // Modo Disponibilidad: oculta citas ocupadas y muestra solo huecos libres compactados
+  const [availabilityOnly, setAvailabilityOnly] = useState(false);
+
+  const calendarRef = useRef<any>(null);
   const [statusFilter, setStatusFilter] = useState<string[]>([]);
   const [specialistFilter, setSpecialistFilter] = useState<string[]>([]);
   const [serviceFilter, setServiceFilter] = useState<string[]>([]);
   const [locationFilter, setLocationFilter] = useState<string[]>([]);
-  
+
+  // Estado puente para botones rápidos de especialistas en AgendaHeader <-> WeeklyAgendaGrid
+  const [specialistsQuickList, setSpecialistsQuickList] = useState<SpecialistQuickItem[]>([]);
+  const [activeSpecialistJump, setActiveSpecialistJump] = useState<string>("all");
+  const [jumpTick, setJumpTick] = useState<number>(0);
+
   const isReservationDrawerOpen = useUIStore((state) => state.isReservationDrawerOpen);
   const closeReservationDrawer = useUIStore((state) => state.closeReservationDrawer);
   const openReservationDrawer = useUIStore((state) => state.openReservationDrawer);
@@ -85,6 +93,15 @@ export default function AgendaLayout() {
   const [isAuthorized, setIsAuthorized] = useState(false);
 
   const toggleSidebar = () => setSidebarCollapsed((v) => !v);
+
+  const handleToggleAvailability = useCallback(() => {
+    setAvailabilityOnly((prev) => !prev);
+  }, []);
+
+  const handleJumpToSpecialist = useCallback((specialistId: string) => {
+    setActiveSpecialistJump(specialistId);
+    setJumpTick((prev) => prev + 1);
+  }, []);
 
   useEffect(() => {
     setWeekBlock(getBlockForDate(currentDate));
@@ -197,9 +214,9 @@ export default function AgendaLayout() {
       title: "",
       start,
       end: new Date(start.getTime() + 60 * 60000),
-      raw: { 
-        especialista, 
-        appointment_at_local: start 
+      raw: {
+        especialista,
+        appointment_at_local: start,
       },
     });
     openReservationDrawer();
@@ -210,7 +227,7 @@ export default function AgendaLayout() {
   ========================================================= */
   const calendarAppointments = useMemo(() => {
     const groupTotals: Record<string, number> = {};
-    appointments.forEach(a => {
+    appointments.forEach((a) => {
       if (a.appointment_id) {
         groupTotals[a.appointment_id] = (groupTotals[a.appointment_id] || 0) + Number(a.price || 0);
       }
@@ -227,7 +244,7 @@ export default function AgendaLayout() {
       .map((a) => {
         const start = parseLocalDate(a.appointment_at);
         const end = new Date(start.getTime() + Number(a.duration || 60) * 60000);
-        
+
         const totalCalculado = a.appointment_id ? groupTotals[a.appointment_id] : Number(a.price || 0);
 
         return {
@@ -236,10 +253,10 @@ export default function AgendaLayout() {
           start,
           end,
           bg_color: a.bg_color,
-          raw: { 
-            ...a, 
+          raw: {
+            ...a,
             appointment_at_local: start.toISOString(),
-            groupTotal: totalCalculado 
+            groupTotal: totalCalculado,
           },
         };
       });
@@ -252,8 +269,16 @@ export default function AgendaLayout() {
           <AgendaHeader
             currentDate={currentDate}
             onToday={() => setCurrentDate(normalizeLocalDate(new Date()))}
-            onPrev={() => setCurrentDate(d => normalizeLocalDate(new Date(d.getTime() - 86400000 * (viewMode === "week" ? 7 : 1))))}
-            onNext={() => setCurrentDate(d => normalizeLocalDate(new Date(d.getTime() + 86400000 * (viewMode === "week" ? 7 : 1))))}
+            onPrev={() =>
+              setCurrentDate((d) =>
+                normalizeLocalDate(new Date(d.getTime() - 86400000 * (viewMode === "week" ? 7 : 1)))
+              )
+            }
+            onNext={() =>
+              setCurrentDate((d) =>
+                normalizeLocalDate(new Date(d.getTime() + 86400000 * (viewMode === "week" ? 7 : 1)))
+              )
+            }
             view={viewMode}
             setView={setViewMode}
             weekBlock={weekBlock}
@@ -267,6 +292,11 @@ export default function AgendaLayout() {
             serviceFilter={serviceFilter}
             setServiceFilter={setServiceFilter}
             onDateChange={handleDateChange}
+            specialistsQuickList={specialistsQuickList}
+            activeSpecialistJump={activeSpecialistJump}
+            onJumpToSpecialist={handleJumpToSpecialist}
+            availabilityOnly={availabilityOnly}
+            onToggleAvailability={handleToggleAvailability}
           />
         }
         agenda={
@@ -278,22 +308,26 @@ export default function AgendaLayout() {
           ) : (
             <div className="h-full w-full">
               {viewMode === "day" ? (
-                <DailyAgendaGrid 
-                  appointments={calendarAppointments} 
-                  currentDate={currentDate} 
-                  onViewDetails={handleViewAppointment} 
-                  onCreateFromSlot={isAuthorized ? handleCreateFromSlot : undefined} 
+                <DailyAgendaGrid
+                  appointments={calendarAppointments}
+                  currentDate={currentDate}
+                  onViewDetails={handleViewAppointment}
+                  onCreateFromSlot={isAuthorized ? handleCreateFromSlot : undefined}
                 />
               ) : viewMode === "month" ? (
                 <MonthlyAgendaGrid appointments={calendarAppointments} currentDate={currentDate} />
               ) : (
-                <WeeklyAgendaGrid 
-                  appointments={calendarAppointments} 
-                  currentDate={currentDate} 
-                  onViewDetails={handleViewAppointment} 
+                <WeeklyAgendaGrid
+                  appointments={calendarAppointments}
+                  currentDate={currentDate}
+                  onViewDetails={handleViewAppointment}
                   onCreateFromSlot={isAuthorized ? handleCreateFromSlot : undefined}
-                  specialistFilter={specialistFilter} 
+                  specialistFilter={specialistFilter}
                   weekBlock={weekBlock}
+                  onSpecialistsLoaded={setSpecialistsQuickList}
+                  jumpToSpecialistId={activeSpecialistJump}
+                  jumpTick={jumpTick}
+                  availabilityOnly={availabilityOnly}
                 />
               )}
             </div>
@@ -303,7 +337,10 @@ export default function AgendaLayout() {
 
       <ReservationDrawer
         isOpen={isReservationDrawerOpen}
-        onClose={() => { closeReservationDrawer(); setEditingAppointment(null); }}
+        onClose={() => {
+          closeReservationDrawer();
+          setEditingAppointment(null);
+        }}
         appointmentData={editingAppointment}
         onSuccess={fetchAppointments}
       />

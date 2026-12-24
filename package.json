@@ -1,6 +1,6 @@
 {
   "name": "lehanastudio",
-  "version": "13.10.4",
+  "version": "13.10.6",
   "private": true,
   "scripts": {
     "dev": "next dev",

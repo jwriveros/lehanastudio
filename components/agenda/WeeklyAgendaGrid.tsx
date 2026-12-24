@@ -8,386 +8,531 @@ import {
   startOfWeek,
 } from "date-fns";
 import { es } from "date-fns/locale";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Camera, Loader2 } from "lucide-react";
+import { toast } from "sonner";
+import { supabase } from "@/lib/supabaseClient";
 import AgendaEventCard from "./AgendaEventCard";
 import type { CalendarAppointment } from "./types";
+import type { SpecialistQuickItem } from "./AgendaHeader";
 
-type TooltipInfo = {
-  cliente: string;
-  servicio: string;
-  estado?: string;
-  hora?: string;
-  especialista?: string;
+type SpecialistRow = SpecialistQuickItem;
+
+type FreeSlot = {
+  start: Date;
+  end: Date;
+  minutes: number;
 };
 
-/* =========================
-   CONFIGURACIÓN DE LA REJILLA
-========================= */
 const START_HOUR = 7;
 const END_HOUR = 22;
 const SLOT_MINUTES = 30;
-const SLOT_HEIGHT = 52;
-const HEADER_HEIGHT = 72;
-const VISUAL_GAP = 2;
+const SLOT_HEIGHT = 36;
+const AVAILABILITY_SLOT_HEIGHT = 22; // Alto compacto para el modo Disponibilidad
+const LABEL_COL_WIDTH = 190;
+const DAY_COL_WIDTH = 220;
+const BLOCK2_START_DAY_INDEX = 4; // Viernes
+const STORAGE_BUCKET = "especialistas";
 
-// Inclusión de especialistas
-const ALL_SPECIALISTS = [
-  "Leslie Gutierrez",
-  "Yucelis Moscote",
-  "Nary Cabrales",
-  "Andrea Garcia",
+const FALLBACK_SPECIALISTS: SpecialistRow[] = [
+  { id: "leslie", name: "Leslie Gutierrez", color: "#9F7AEA", avatar_url: null },
+  { id: "nary", name: "Nary Cabrales", color: "#4FD1C5", avatar_url: null },
+  { id: "andrea", name: "Andrea Garcia", color: "#F6AD55", avatar_url: null },
 ];
-const ALL_SPECIALIST_TITLES = ["Leslie", "Yuce", "Nary", "Andrea"];
 
-/* =========================
-   COMPONENTE PRINCIPAL
-========================= */
+function getInitials(name: string): string {
+  return name
+    .split(" ")
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() || "")
+    .join("");
+}
+
+/**
+ * Identifica citas que no bloquean agenda (canceladas, anuladas o no presentadas)
+ * para que cuenten como huecos disponibles en el modo Disponibilidad.
+ */
+function isInactiveStatus(estado?: string | null): boolean {
+  const st = String(estado || "").toLowerCase();
+  return (
+    st.includes("cancelad") ||
+    st.includes("anulado") ||
+    st.includes("no se present") ||
+    st.includes("no asist")
+  );
+}
+
+/**
+ * Calcula los huecos libres de un día restando citas activas
+ * (ignora canceladas, anuladas o "no se presentó").
+ */
+function buildFreeSlotsForDay(
+  day: Date,
+  dayAppts: CalendarAppointment[],
+  startHour = START_HOUR,
+  endHour = END_HOUR,
+  stepMinutes = SLOT_MINUTES
+): FreeSlot[] {
+  const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate(), startHour, 0, 0);
+  const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate(), endHour, 0, 0);
+
+  const busy = dayAppts
+    .filter((a) => !isInactiveStatus(a.raw?.estado))
+    .map((a) => ({
+      start: new Date(Math.max(a.start.getTime(), dayStart.getTime())),
+      end: new Date(Math.min(a.end.getTime(), dayEnd.getTime())),
+    }))
+    .filter((b) => b.end > b.start)
+    .sort((a, b) => a.start.getTime() - b.start.getTime());
+
+  const free: FreeSlot[] = [];
+  let cursor = dayStart;
+
+  for (const block of busy) {
+    if (block.start > cursor) {
+      const minutes = Math.round((block.start.getTime() - cursor.getTime()) / 60000);
+      if (minutes >= stepMinutes) {
+        free.push({ start: new Date(cursor), end: new Date(block.start), minutes });
+      }
+    }
+    if (block.end > cursor) {
+      cursor = block.end;
+    }
+  }
+
+  if (dayEnd > cursor) {
+    const minutes = Math.round((dayEnd.getTime() - cursor.getTime()) / 60000);
+    if (minutes >= stepMinutes) {
+      free.push({ start: new Date(cursor), end: new Date(dayEnd), minutes });
+    }
+  }
+
+  return free;
+}
+
 export default function WeeklyAgendaGrid({
   appointments = [],
   currentDate = new Date(),
-  tooltip,
   onViewDetails,
   onCreateFromSlot,
   specialistFilter = [],
   weekBlock = "block1",
+  onSpecialistsLoaded,
+  jumpToSpecialistId = "all",
+  jumpTick = 0,
+  availabilityOnly = false,
 }: {
   appointments: CalendarAppointment[];
   currentDate: Date;
-  tooltip?: TooltipInfo;
   onViewDetails?: (appt: CalendarAppointment) => void;
   onCreateFromSlot?: (data: { especialista: string; start: Date }) => void;
   specialistFilter?: string[];
   weekBlock?: "block1" | "block2";
+  onSpecialistsLoaded?: (list: SpecialistQuickItem[]) => void;
+  jumpToSpecialistId?: string;
+  jumpTick?: number;
+  availabilityOnly?: boolean;
 }) {
   const [now, setNow] = useState<Date>(() => new Date());
+  const [specialists, setSpecialists] = useState<SpecialistRow[]>(FALLBACK_SPECIALISTS);
+  const [uploadingId, setUploadingId] = useState<string | null>(null);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const verticalContainerRef = useRef<HTMLDivElement | null>(null);
+  const dayHeaderRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   useEffect(() => {
-    const interval = setInterval(() => setNow(new Date()), 60_000);
-    return () => clearInterval(interval);
+    const t = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(t);
   }, []);
 
-  const validCurrentDate =
-    currentDate instanceof Date && !isNaN(currentDate.getTime())
-      ? currentDate
-      : new Date();
+  // Sincronizar especialistas con rol ESPECIALISTA desde app_users y notificar a AgendaHeader
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const { data, error } = await supabase
+        .from("app_users")
+        .select("id, name, color, role, avatar_url")
+        .eq("role", "ESPECIALISTA")
+        .order("name", { ascending: true });
 
-  const weekStart = startOfWeek(validCurrentDate, { weekStartsOn: 1 });
-  const allDays = Array.from({ length: 7 }).map((_, i) => addDays(weekStart, i));
+      if (!active) return;
+      if (!error && data && data.length > 0) {
+        const mapped: SpecialistRow[] = data.map((u: any) => ({
+          id: u.id,
+          name: u.name,
+          color: u.color || "#f43f5e",
+          avatar_url: u.avatar_url || null,
+        }));
+        setSpecialists(mapped);
+        onSpecialistsLoaded?.(mapped);
+      } else {
+        onSpecialistsLoaded?.(FALLBACK_SPECIALISTS);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [onSpecialistsLoaded]);
 
-  // Segmentación de la semana según el bloque activo
-  const days =
-    weekBlock === "block1"
-      ? allDays.slice(0, 4) // Lunes, Martes, Miércoles, Jueves
-      : allDays.slice(4, 7); // Viernes, Sábado, Domingo
-
-  const hours: number[] = [];
-  for (let h = START_HOUR; h < END_HOUR; h += SLOT_MINUTES / 60) {
-    hours.push(h);
-  }
-
-  const totalHeight = hours.length * SLOT_HEIGHT;
-
-  const nowMinutesFromStart = differenceInMinutes(
-    now,
-    new Date(now.getFullYear(), now.getMonth(), now.getDate(), START_HOUR, 0)
+  const validDate =
+    currentDate instanceof Date && !isNaN(currentDate.getTime()) ? currentDate : new Date();
+  const weekStart = startOfWeek(validDate, { weekStartsOn: 1 });
+  const days = useMemo(
+    () => Array.from({ length: 7 }).map((_, i) => addDays(weekStart, i)),
+    [weekStart]
   );
-  const safeNowMinutes = isNaN(nowMinutesFromStart) ? 0 : nowMinutesFromStart;
-  const nowTop = (safeNowMinutes / SLOT_MINUTES) * SLOT_HEIGHT;
 
-  const activeSpecialists =
-    specialistFilter && specialistFilter.length > 0
-      ? ALL_SPECIALISTS.filter((s) => specialistFilter.includes(s))
-      : ALL_SPECIALISTS;
+  // Salto rápido horizontal con Lunes-Jueves / Viernes-Domingo
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+    if (weekBlock === "block1") {
+      container.scrollTo({ left: 0, behavior: "smooth" });
+      return;
+    }
+    const fridayEl = dayHeaderRefs.current[BLOCK2_START_DAY_INDEX];
+    if (fridayEl) {
+      container.scrollTo({
+        left: Math.max(0, fridayEl.offsetLeft - LABEL_COL_WIDTH),
+        behavior: "smooth",
+      });
+    }
+  }, [weekBlock, weekStart]);
 
-  const safeSpecialistCount = Math.max(1, activeSpecialists.length);
+  // Desplazamiento vertical disparado desde los botones de AgendaHeader
+  useEffect(() => {
+    if (jumpTick === 0) return;
+    const container = verticalContainerRef.current;
+    if (!container) return;
 
-  const activeTitles = activeSpecialists.map(
-    (s) => ALL_SPECIALIST_TITLES[ALL_SPECIALISTS.indexOf(s)] || "E"
-  );
+    if (jumpToSpecialistId === "all") {
+      container.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
+    const rowEl = rowRefs.current[jumpToSpecialistId];
+    if (rowEl) {
+      const targetTop = Math.max(0, rowEl.offsetTop - 56);
+      container.scrollTo({ top: targetTop, behavior: "smooth" });
+    }
+  }, [jumpToSpecialistId, jumpTick]);
+
+  const visibleSpecialists = useMemo(() => {
+    if (!specialistFilter || specialistFilter.length === 0) return specialists;
+    return specialists.filter((s) => specialistFilter.includes(s.name));
+  }, [specialists, specialistFilter]);
+
+  const hours = useMemo(() => {
+    const list: number[] = [];
+    for (let h = START_HOUR; h < END_HOUR; h += SLOT_MINUTES / 60) list.push(h);
+    return list;
+  }, []);
+
+  const activeSlotHeight = availabilityOnly ? AVAILABILITY_SLOT_HEIGHT : SLOT_HEIGHT;
+  const totalSlotsHeight = hours.length * activeSlotHeight;
+  const gridCols = `${LABEL_COL_WIDTH}px repeat(${days.length}, minmax(${DAY_COL_WIDTH}px, 1fr))`;
+
+  // Subir imagen de perfil y guardar URL en app_users.avatar_url
+  const handleUploadAvatar = async (spec: SpecialistRow, file?: File) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      toast.error("Selecciona un archivo de imagen válido.");
+      return;
+    }
+
+    setUploadingId(spec.id);
+    try {
+      const ext = file.name.split(".").pop()?.toLowerCase() || "png";
+      const safeName = spec.name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const filePath = `${safeName}_${Date.now()}.${ext}`;
+
+      const { error: uploadError } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .upload(filePath, file, { upsert: true });
+
+      if (uploadError) {
+        throw new Error(uploadError.message);
+      }
+
+      const { data: publicUrlData } = supabase.storage
+        .from(STORAGE_BUCKET)
+        .getPublicUrl(filePath);
+
+      const publicUrl = publicUrlData?.publicUrl;
+      if (!publicUrl) {
+        throw new Error("No se pudo obtener la URL pública de la imagen.");
+      }
+
+      const { error: updateError } = await supabase
+        .from("app_users")
+        .update({ avatar_url: publicUrl })
+        .eq("id", spec.id);
+
+      if (updateError) {
+        throw new Error(updateError.message);
+      }
+
+      const updatedList = specialists.map((item) =>
+        item.id === spec.id ? { ...item, avatar_url: publicUrl } : item
+      );
+      setSpecialists(updatedList);
+      onSpecialistsLoaded?.(updatedList);
+      toast.success(`Foto actualizada para ${spec.name}`);
+    } catch (err: any) {
+      toast.error(`No se pudo guardar la imagen: ${err?.message || "error"}`);
+    } finally {
+      setUploadingId(null);
+    }
+  };
 
   return (
-    /* 1. Contenedor principal con scroll horizontal */
-    <div className="w-full overflow-x-auto pb-4 font-sans antialiased">
-      
-      {/* 2. Contenedor unificado con scroll vertical */}
-      <div className="w-full min-w-[750px] lg:min-w-full border border-gray-200 dark:border-gray-800 rounded-2xl bg-white dark:bg-gray-950 overflow-y-auto max-h-[calc(100vh-210px)]">
-        
-        {/* ENCABEZADO PEGAJOSO (Sticky Top) */}
+    <div className="flex flex-col w-full font-sans antialiased">
+      {/* Contenedor horizontal continuo */}
+      <div ref={scrollRef} className="w-full overflow-x-auto pb-4">
         <div
-          className="sticky top-0 z-15 grid border-b border-gray-200 bg-gray-50 dark:border-gray-800 dark:bg-gray-900 shadow-sm"
-          style={{
-            gridTemplateColumns: `64px repeat(${days.length}, minmax(0, 1fr))`,
-            minHeight: HEADER_HEIGHT,
-          }}
+          ref={verticalContainerRef}
+          className="w-max min-w-full rounded-2xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950 overflow-y-auto max-h-[calc(100vh-210px)] relative"
         >
-          <div className="border-r border-gray-200 dark:border-gray-800 bg-gray-100 dark:bg-gray-900 flex items-center justify-center text-[10px] font-black text-gray-400">
-            HORA
-          </div>
-
-          {days.map((day) => {
-            const isToday = isSameDay(day, now);
-            return (
-              <div
-                key={day.toISOString()}
-                className="flex flex-col border-r border-gray-300 dark:border-gray-800 last:border-r-0 bg-gray-50 dark:bg-gray-900"
-              >
-                {/* Nombre y número del día */}
-                <div className="flex flex-row items-center justify-center gap-1.5 py-2 border-b border-gray-200 dark:border-gray-700">
-                  <span className="text-[10px] sm:text-xs font-bold uppercase text-gray-600 dark:text-gray-400 truncate">
+          {/* Encabezado de días */}
+          <div
+            className="sticky top-0 z-40 grid border-b-2 border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-900"
+            style={{ gridTemplateColumns: gridCols }}
+          >
+            <div className="sticky left-0 z-50 flex items-center justify-center border-r border-gray-200 dark:border-gray-800 bg-gray-100 dark:bg-gray-900 text-[10px] font-black uppercase text-gray-500">
+              Especialista
+            </div>
+            {days.map((day, idx) => {
+              const isToday = isSameDay(day, now);
+              return (
+                <div
+                  key={day.toISOString()}
+                  ref={(el) => {
+                    dayHeaderRefs.current[idx] = el;
+                  }}
+                  className={`flex items-center justify-center gap-1.5 py-2.5 border-r last:border-r-0 border-gray-200 dark:border-gray-800 ${
+                    idx === BLOCK2_START_DAY_INDEX ? "border-l-2 border-l-rose-400" : ""
+                  }`}
+                >
+                  <span className="text-[11px] font-bold uppercase text-gray-600 dark:text-gray-300">
                     {format(day, "EEEE", { locale: es })}
                   </span>
-                  <div
-                    className={`flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded-full text-[10px] sm:text-xs font-bold ${
-                      isToday
-                        ? "bg-rose-500 text-white"
-                        : "text-gray-800 dark:text-gray-200"
+                  <span
+                    className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold ${
+                      isToday ? "bg-rose-500 text-white" : "text-gray-800 dark:text-gray-200"
                     }`}
                   >
                     {format(day, "dd")}
-                  </div>
+                  </span>
                 </div>
-
-                {/* Subcolumnas de Especialistas (Leslie, Yuce, Nary, Andrea) */}
-                <div
-                  className="grid flex-1 w-full"
-                  style={{
-                    gridTemplateColumns: `repeat(${safeSpecialistCount}, 1fr)`,
-                  }}
-                >
-                  {activeTitles.map((title, i) => (
-                    <div
-                      key={i}
-                      className="flex items-center justify-center border-r last:border-r-0 border-gray-200 text-[9px] sm:text-[10px] font-bold text-gray-500 bg-white dark:bg-gray-800/50 dark:border-gray-700 dark:text-gray-300"
-                    >
-                      {title}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* CUERPO PRINCIPAL DE LA REJILLA */}
-        <div
-          className="grid"
-          style={{
-            gridTemplateColumns: `64px repeat(${days.length}, minmax(0, 1fr))`,
-          }}
-        >
-          {/* Columna con etiquetas de horas */}
-          <div className="border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950">
-            <div className="relative" style={{ height: totalHeight }}>
-              {hours.map((h, i) => (
-                <div
-                  key={i}
-                  style={{ height: SLOT_HEIGHT }}
-                  className="flex items-start justify-end pr-2 pt-1 text-[10px] sm:text-xs font-medium text-gray-400 dark:text-gray-500"
-                >
-                  {format(
-                    new Date(0, 0, 0, Math.floor(h), (h % 1) * 60),
-                    "h:mm a"
-                  )}
-                </div>
-              ))}
-            </div>
+              );
+            })}
           </div>
 
-          {/* Columnas para cada día visible */}
-          {days.map((day) => {
-            const dayAppointments = (appointments || []).filter(
-              (a) =>
-                a?.start &&
-                a.start.getFullYear() === day.getFullYear() &&
-                a.start.getMonth() === day.getMonth() &&
-                a.start.getDate() === day.getDate() &&
-                activeSpecialists.includes(a.raw?.especialista)
-            );
-
-            return (
-              <div
-                key={day.toISOString()}
-                className="relative border-r border-gray-200 dark:border-gray-800 last:border-r-0 bg-white dark:bg-gray-950"
-              >
-                {/* Cuadrícula de slots disponibles por especialista */}
+          {/* Filas horizontales con división marcada entre especialistas */}
+          <div className="relative z-10">
+            {visibleSpecialists.map((spec, specIdx) => {
+              const accentColor = spec.color || "#f43f5e";
+              return (
                 <div
-                  className="absolute inset-0 z-0"
+                  key={spec.id}
+                  ref={(el) => {
+                    rowRefs.current[spec.id] = el;
+                  }}
+                  className={`grid ${specIdx > 0 ? "border-t-4" : ""}`}
                   style={{
-                    height: totalHeight,
-                    backgroundImage: `repeating-linear-gradient(to bottom, transparent, transparent ${
-                      SLOT_HEIGHT - 1
-                    }px, rgba(0,0,0,0.03) ${SLOT_HEIGHT}px)`,
+                    gridTemplateColumns: gridCols,
+                    borderTopColor: specIdx > 0 ? accentColor : undefined,
                   }}
                 >
-                  <div
-                    className="grid h-full"
-                    style={{
-                      gridTemplateColumns: `repeat(${safeSpecialistCount}, 1fr)`,
-                    }}
-                  >
-                    {activeSpecialists.map((specialist) => (
-                      <div
-                        key={specialist}
-                        className="border-r border-gray-200/50 dark:border-gray-700/50 last:border-r-0"
-                      >
-                        {hours.map((h, idx) => {
-                          const slotStart = new Date(day);
-                          slotStart.setHours(Math.floor(h), (h % 1) * 60, 0, 0);
+                  {/* Columna fija izquierda: solo imagen + nombre */}
+                  <div className="sticky left-0 z-20 flex items-center justify-between gap-2 border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950 px-3 py-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {spec.avatar_url ? (
+                        <img
+                          src={spec.avatar_url}
+                          alt={spec.name}
+                          className="h-9 w-9 rounded-full object-cover border-2 shrink-0"
+                          style={{ borderColor: accentColor }}
+                        />
+                      ) : (
+                        <div
+                          className="flex h-9 w-9 items-center justify-center rounded-full text-xs font-black text-white shrink-0"
+                          style={{ backgroundColor: accentColor }}
+                        >
+                          {getInitials(spec.name)}
+                        </div>
+                      )}
+                      <span className="text-xs font-extrabold text-gray-900 dark:text-gray-100 truncate">
+                        {spec.name}
+                      </span>
+                    </div>
 
-                          return (
-                            <div
-                              key={idx}
-                              className="cursor-pointer transition-colors hover:bg-rose-50/50 dark:hover:bg-rose-950/20"
-                              style={{ height: SLOT_HEIGHT }}
-                              onClick={() =>
-                                onCreateFromSlot?.({
-                                  especialista: specialist,
-                                  start: slotStart,
-                                })
-                              }
-                            />
-                          );
-                        })}
-                      </div>
-                    ))}
+                    <input
+                      ref={(el) => {
+                        fileInputRefs.current[spec.id] = el;
+                      }}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        handleUploadAvatar(spec, file);
+                        e.target.value = "";
+                      }}
+                    />
+
+                    <button
+                      type="button"
+                      disabled={uploadingId === spec.id}
+                      onClick={() => fileInputRefs.current[spec.id]?.click()}
+                      className="p-1.5 rounded-lg border border-gray-200 dark:border-gray-800 text-gray-500 hover:text-rose-500 hover:border-rose-300 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                      title={`Agregar o cambiar foto de ${spec.name}`}
+                    >
+                      {uploadingId === spec.id ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : (
+                        <Camera size={14} />
+                      )}
+                    </button>
                   </div>
-                </div>
 
-                {/* Marcador de hora actual */}
-                {isSameDay(day, now) && nowTop > 0 && !isNaN(nowTop) && (
-                  <div
-                    className="absolute left-0 right-0 z-30 flex items-center pointer-events-none"
-                    style={{
-                      top: nowTop,
-                      transform: "translateY(-1px)",
-                    }}
-                  >
-                    <div className="h-0.5 w-full bg-rose-500" />
-                    <div className="-ml-1 h-2 w-2 rounded-full bg-rose-500" />
-                  </div>
-                )}
-
-                {/* Tarjetas de citas con Cascada Delimitada (Sin invadir la siguiente columna) */}
-                <div
-                  className="relative z-10 pointer-events-none"
-                  style={{ height: totalHeight }}
-                >
-                  {dayAppointments.map((appt) => {
-                    const rawMinutes = differenceInMinutes(
-                      appt.start,
-                      new Date(
-                        appt.start.getFullYear(),
-                        appt.start.getMonth(),
-                        appt.start.getDate(),
-                        START_HOUR,
-                        0
-                      )
+                  {/* Celdas Lunes a Domingo para esa especialista */}
+                  {days.map((day, dayIdx) => {
+                    const daySpecAppts = (appointments || []).filter(
+                      (a) =>
+                        a?.start &&
+                        isSameDay(a.start, day) &&
+                        a.raw?.especialista === spec.name
                     );
-                    const minutesFromStart = isNaN(rawMinutes) ? 0 : rawMinutes;
 
-                    const calculatedTop =
-                      (minutesFromStart / SLOT_MINUTES) * SLOT_HEIGHT +
-                      VISUAL_GAP / 2;
-                    const top = isNaN(calculatedTop) ? 0 : calculatedTop;
-
-                    const rawDuration = differenceInMinutes(appt.end, appt.start);
-                    const durationMinutes =
-                      isNaN(rawDuration) || rawDuration <= 0 ? 30 : rawDuration;
-
-                    const calculatedHeight =
-                      (durationMinutes / SLOT_MINUTES) * SLOT_HEIGHT - VISUAL_GAP;
-                    const height = isNaN(calculatedHeight) ? SLOT_HEIGHT : calculatedHeight;
-
-                    // 1. Citas en conflicto exacto dentro de la MISMA especialista
-                    // Helper para detectar citas canceladas o inactivas
-                    const isInactive = (item: CalendarAppointment) => {
-                      const st = String(item.raw?.estado || "").toLowerCase();
-                      return (
-                        st.includes("cancelad") ||
-                        st.includes("no se presentó") ||
-                        st.includes("no se presento") ||
-                        st.includes("anulado")
-                      );
-                    };
-
-                    const apptIsInactive = isInactive(appt);
-
-                    // 1. Citas en conflicto exacto: las inactivas van PRIMERO (al fondo)
-                    const collidingAppts = dayAppointments
-                      .filter((a) => a.raw?.especialista === appt.raw?.especialista)
-                      .filter((a) => appt.start < a.end && a.start < appt.end)
-                      .sort((a, b) => {
-                        const aInact = isInactive(a);
-                        const bInact = isInactive(b);
-                        if (aInact !== bInact) return aInact ? -1 : 1;
-                        return a.start.getTime() - b.start.getTime();
-                      });
-
-                    const collisionIndex = Math.max(
+                    const dayStartRef = new Date(
+                      day.getFullYear(),
+                      day.getMonth(),
+                      day.getDate(),
+                      START_HOUR,
                       0,
-                      collidingAppts.findIndex((a) => a.id === appt.id)
+                      0
                     );
-                    const totalCollisions = Math.max(1, collidingAppts.length);
-
-                    const rawSpecialistIndex = activeSpecialists.indexOf(
-                      appt.raw?.especialista
-                    );
-                    const specialistIndex = Math.max(0, rawSpecialistIndex);
-
-                    // 2. Ancho base de una columna de especialista
-                    const baseWidth = 100 / safeSpecialistCount;
-                    const leftBase = specialistIndex * baseWidth;
-
-                    // 3. CASCADA CONTENIDA DENTRO DE LA MISMA COLUMNA
-                    // Si no hay colisión, toma el 96% de la columna. Si hay colisión, toma el 68%.
-                    const cardWidthPercent = totalCollisions > 1 
-                      ? baseWidth * 0.68 
-                      : baseWidth * 0.96;
-
-                    // Desplazamiento máximo controlado de 15% por cada colisión
-                    const offsetShift = totalCollisions > 1 
-                      ? Math.min(collisionIndex * (baseWidth * 0.15), baseWidth * 0.28) 
-                      : 0;
-
-                    const itemLeft = leftBase + offsetShift;
+                    const freeSlots = availabilityOnly
+                      ? buildFreeSlotsForDay(day, daySpecAppts)
+                      : [];
 
                     return (
                       <div
-                        key={appt.id}
-                        className={`absolute pointer-events-auto transition-all duration-200 ${
-                          apptIsInactive ? "hover:z-10" : "hover:z-50 hover:scale-[1.02]"
+                        key={`${spec.id}-${day.toISOString()}`}
+                        className={`relative border-r last:border-r-0 border-gray-200 dark:border-gray-800 ${
+                          dayIdx === BLOCK2_START_DAY_INDEX ? "border-l-2 border-l-rose-400" : ""
                         }`}
-                        style={{
-                          top,
-                          height,
-                          width: `${cardWidthPercent}%`,
-                          left: `calc(${itemLeft}% + 2px)`,
-                          maxWidth: `calc(${baseWidth}% - 4px)`,
-                          zIndex: apptIsInactive ? 1 : 20 + collisionIndex,
-                        }}
+                        style={{ height: totalSlotsHeight }}
                       >
-                        <AgendaEventCard
-                          appointment={appt}
-                          onViewDetails={onViewDetails}
-                          style={{
-                            top: 0,
-                            height: "100%",
-                            width: "100%",
-                            left: 0,
-                            backgroundColor: appt.bg_color || "#f43f5e",
-                            boxShadow:
-                              totalCollisions > 1
-                                ? "-3px 4px 10px rgba(0,0,0,0.2)"
-                                : "none",
-                          }}
-                        />
+                        {availabilityOnly ? (
+                          /* MODO DISPONIBILIDAD: filas compactas y bloques libres clicables */
+                          <div className="relative h-full w-full p-0.5">
+                            {freeSlots.map((slot, idx) => {
+                              const minsFromStart = Math.max(
+                                0,
+                                Math.round(
+                                  (slot.start.getTime() - dayStartRef.getTime()) / 60000
+                                )
+                              );
+                              const top = (minsFromStart / SLOT_MINUTES) * activeSlotHeight;
+                              const height = Math.max(
+                                20,
+                                (slot.minutes / SLOT_MINUTES) * activeSlotHeight - 2
+                              );
+
+                              return (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() =>
+                                    onCreateFromSlot?.({
+                                      especialista: spec.name,
+                                      start: slot.start,
+                                    })
+                                  }
+                                  style={{ top, height }}
+                                  className="absolute left-0.5 right-0.5 rounded-lg border border-dashed border-emerald-500/60 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 px-1.5 py-0.5 text-left transition-colors cursor-pointer flex items-center justify-between gap-1 overflow-hidden"
+                                >
+                                  <span className="text-[9px] font-black uppercase shrink-0">
+                                    Libre
+                                  </span>
+                                  <span className="text-[9px] font-semibold truncate">
+                                    {format(slot.start, "h:mm a")} – {format(slot.end, "h:mm a")}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          /* MODO NORMAL: slots clicables + tarjetas de citas */
+                          <>
+                            <div
+                              className="grid h-full"
+                              style={{ gridTemplateRows: `repeat(${hours.length}, minmax(0, 1fr))` }}
+                            >
+                              {hours.map((h, i) => {
+                                const slotStart = new Date(day);
+                                slotStart.setHours(Math.floor(h), (h % 1) * 60, 0, 0);
+                                return (
+                                  <div
+                                    key={i}
+                                    onClick={() =>
+                                      onCreateFromSlot?.({
+                                        especialista: spec.name,
+                                        start: slotStart,
+                                      })
+                                    }
+                                    className="border-b border-gray-100 dark:border-gray-900 hover:bg-rose-50/40 dark:hover:bg-rose-950/20 cursor-pointer px-1.5 flex items-center text-[9px] text-gray-400"
+                                  >
+                                    {i % 2 === 0
+                                      ? format(new Date(0, 0, 0, Math.floor(h), 0), "h a")
+                                      : ""}
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {daySpecAppts.map((appt) => {
+                              const minsFromStart = Math.max(
+                                0,
+                                differenceInMinutes(appt.start, dayStartRef)
+                              );
+                              const durationMins = Math.max(
+                                30,
+                                differenceInMinutes(appt.end, appt.start) || 30
+                              );
+                              const top = (minsFromStart / SLOT_MINUTES) * activeSlotHeight;
+                              const height = (durationMins / SLOT_MINUTES) * activeSlotHeight;
+
+                              return (
+                                <AgendaEventCard
+                                  key={appt.id}
+                                  appointment={appt}
+                                  onViewDetails={onViewDetails}
+                                  style={{
+                                    top,
+                                    height: Math.max(28, height - 2),
+                                    left: 4,
+                                    right: 4,
+                                    backgroundColor: appt.bg_color || accentColor,
+                                  }}
+                                />
+                              );
+                            })}
+                          </>
+                        )}
                       </div>
                     );
                   })}
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

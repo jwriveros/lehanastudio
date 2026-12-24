@@ -89,7 +89,7 @@ export default function AgendaEventCard({
     appointment.raw?.especialista
   );
 
-  // 1. Forzamos zIndex: 1 en canceladas y zIndex: 30 en activas
+  // Mantenemos zIndex bajo (10 activas / 1 inactivas) para no tapar el encabezado sticky (z-40/z-50)
   const cardStyle: CSSProperties = isSpecialStatus
     ? {
         ...style,
@@ -98,8 +98,9 @@ export default function AgendaEventCard({
     : {
         ...style,
         backgroundColor: resolvedBgColor,
-        zIndex: 30,
+        zIndex: 10,
       };
+
   // Clases visuales dinámicas según el estado
   const statusContainerClasses = isAnnulled
     ? "bg-red-500/20 dark:bg-red-950/60 border-red-300/80 dark:border-red-800/70 opacity-65 hover:opacity-85"
@@ -143,9 +144,9 @@ export default function AgendaEventCard({
     <div
       onClick={() => onViewDetails?.(appointment)}
       className={`
-        absolute group rounded-2xl shadow-xs border-l-[3.5px] 
+        absolute group rounded-2xl shadow-xs border-l-[3.5px]
         cursor-pointer transition-all duration-300 ease-out
-        ${isSpecialStatus ? "z-[1] hover:z-[5]" : "z-[30] hover:z-[50] hover:scale-[1.01]"} 
+        ${isSpecialStatus ? "z-[1] hover:z-[5]" : "z-[10] hover:z-[20] hover:scale-[1.01]"}
         active:scale-[0.98] overflow-hidden select-none
         ${border}
         ${statusContainerClasses}
@@ -153,7 +154,6 @@ export default function AgendaEventCard({
       style={cardStyle}
     >
       <div className="p-2 h-full flex flex-col justify-between overflow-hidden relative backdrop-blur-[1px]">
-        
         {/* SECCIÓN SUPERIOR: CLIENTE Y SERVICIO */}
         <div className="space-y-0.5">
           <div className="flex items-center justify-between gap-1">
@@ -179,13 +179,12 @@ export default function AgendaEventCard({
               {estadoActual?.replace("Cita ", "") || "Reserva"}
             </span>
           </div>
-          
+
           {/* PRECIO EN CÁPSULA TRASLÚCIDA */}
           <span className={`text-[9px] font-black px-2 py-0.5 rounded-full shrink-0 shadow-2xs ${pricePillClasses}`}>
             ${Number(total).toLocaleString("es-CO")}
           </span>
         </div>
-        
       </div>
     </div>
   );

@@ -207,28 +207,35 @@ export default function AppSidebar({ isCollapsed = false, onClose }: AppSidebarP
               key={item.href}
               href={item.href}
               onClick={handleItemClick}
-              className={`group relative flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all duration-200 cursor-pointer w-full ${
+              title={isCollapsed ? item.name : undefined}
+              className={`group relative flex items-center rounded-xl text-xs font-semibold transition-all duration-200 cursor-pointer w-full ${
+                isCollapsed ? "md:justify-center md:px-0 px-3 gap-3" : "gap-3 px-3"
+              } py-2.5 ${
                 isActive
                   ? "bg-rose-500 text-white shadow-sm shadow-rose-500/30"
                   : "text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-zinc-800/60"
               }`}
             >
               <div className="flex items-center justify-center w-5 h-5 shrink-0">
-                <Icon 
-                  size={18} 
+                <Icon
+                  size={18}
                   className={`transition-transform duration-200 group-hover:scale-110 ${
-                    isActive 
-                      ? "text-white" 
+                    isActive
+                      ? "text-white"
                       : "text-zinc-500 group-hover:text-rose-500 dark:text-zinc-400"
-                  }`} 
+                  }`}
                 />
               </div>
 
-              <span className={`text-xs tracking-wide font-medium whitespace-nowrap ${
-                isActive 
-                  ? "text-white" 
-                  : "text-zinc-700 dark:text-zinc-200 group-hover:text-zinc-900 dark:group-hover:text-white"
-              }`}>
+              <span
+                className={`text-xs tracking-wide font-medium whitespace-nowrap ${
+                  isCollapsed ? "md:hidden" : "inline"
+                } ${
+                  isActive
+                    ? "text-white"
+                    : "text-zinc-700 dark:text-zinc-200 group-hover:text-zinc-900 dark:group-hover:text-white"
+                }`}
+              >
                 {item.name}
               </span>
             </Link>
@@ -242,12 +249,19 @@ export default function AppSidebar({ isCollapsed = false, onClose }: AppSidebarP
           type="button"
           onClick={handleLogout}
           disabled={isLoggingOut}
-          className="group flex w-full items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold text-rose-500 hover:bg-rose-500/10 transition-all duration-200 cursor-pointer disabled:opacity-50"
+          title={isCollapsed ? "Salir" : undefined}
+          className={`group flex w-full items-center rounded-xl text-xs font-semibold text-rose-500 hover:bg-rose-500/10 transition-all duration-200 cursor-pointer disabled:opacity-50 ${
+            isCollapsed ? "md:justify-center md:px-0 px-3 gap-3" : "gap-3 px-3"
+          } py-2.5`}
         >
           <div className="flex items-center justify-center w-5 h-5 shrink-0">
             <LogOut size={18} className="transition-transform duration-200 group-hover:rotate-12" />
           </div>
-          <span className="text-xs tracking-wide font-medium whitespace-nowrap">
+          <span
+            className={`text-xs tracking-wide font-medium whitespace-nowrap ${
+              isCollapsed ? "md:hidden" : "inline"
+            }`}
+          >
             {isLoggingOut ? "Cerrando..." : "Salir"}
           </span>
         </button>

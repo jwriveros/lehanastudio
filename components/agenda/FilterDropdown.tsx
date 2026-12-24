@@ -1,113 +1,165 @@
 "use client";
 
-import React, { useState, useRef, useEffect } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronDown, Check } from "lucide-react";
+
+export interface FilterOption {
+  label: string;
+  value: string;
+}
 
 interface FilterDropdownProps {
   label: string;
-  options: { label: string; value: string }[];
+  options: FilterOption[];
   selected: string[];
-  onChange: (selected: string[]) => void;
-  align?: "left" | "right";
+  onChange: (values: string[]) => void;
 }
 
-export const FilterDropdown: React.FC<FilterDropdownProps> = ({
+const MENU_WIDTH = 220;
+const VERTICAL_GAP = 8;
+
+export function FilterDropdown({
   label,
   options,
   selected,
   onChange,
-  align = "left", // Cambiado a "left" por defecto para mejor flujo natural
-}) => {
-  const [isOpen, setIsOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
+}: FilterDropdownProps) {
+  const [open, setOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  const [coords, setCoords] = useState<{ top: number; left: number }>({
+    top: 0,
+    left: 0,
+  });
+
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    setMounted(true);
   }, []);
 
-  const handleToggleOption = (value: string) => {
-    if (selected.includes(value)) {
-      onChange(selected.filter((item) => item !== value));
-    } else {
-      onChange([...selected, value]);
+  // Calcula la posición del menú debajo del botón evitando desbordes laterales
+  const updatePosition = useCallback(() => {
+    if (typeof window === "undefined" || !buttonRef.current) return;
+    const rect = buttonRef.current.getBoundingClientRect();
+    const margin = 12;
+
+    const preferredLeft = rect.right - MENU_WIDTH;
+    const clampedLeft = Math.max(
+      margin,
+      Math.min(preferredLeft, window.innerWidth - MENU_WIDTH - margin)
+    );
+
+    setCoords({
+      top: rect.bottom + VERTICAL_GAP,
+      left: clampedLeft,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    updatePosition();
+
+    const handleSync = () => updatePosition();
+    window.addEventListener("resize", handleSync);
+    window.addEventListener("scroll", handleSync, true);
+
+    return () => {
+      window.removeEventListener("resize", handleSync);
+      window.removeEventListener("scroll", handleSync, true);
+    };
+  }, [open, updatePosition]);
+
+  const toggleValue = (value: string) => {
+    if (value === "Todas") {
+      onChange(["Todas"]);
+      return;
     }
+
+    const cleanSelected = selected.filter((v) => v !== "Todas");
+    const exists = cleanSelected.includes(value);
+    const next = exists
+      ? cleanSelected.filter((v) => v !== value)
+      : [...cleanSelected, value];
+
+    onChange(next);
   };
 
-  const hasSelection = selected.length > 0 && !selected.includes("Todas");
-  const selectedCount = selected.filter((s) => s !== "Todas").length;
-
-  // Lógica de posición adaptable:
-  // En móviles previene salirse por la izquierda usando left-0. En escritorios respeta 'align'.
-  const alignmentClasses =
-    align === "right"
-      ? "left-0 sm:left-auto sm:right-0"
-      : "left-0";
+  const activeCount = selected.filter((v) => v !== "Todas").length;
 
   return (
-    <div className="relative inline-block" ref={containerRef}>
+    <>
       <button
+        ref={buttonRef}
         type="button"
-        onClick={() => setIsOpen(!isOpen)}
-        className={`flex items-center gap-2 px-3.5 py-2 rounded-2xl border text-xs font-bold transition-all cursor-pointer shadow-2xs ${
-          hasSelection
-            ? "bg-rose-500/10 border-rose-500/30 text-rose-500 dark:text-rose-400"
-            : "bg-white dark:bg-zinc-950 border-zinc-200/80 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 hover:border-rose-400/50"
+        onClick={() => {
+          if (!open) updatePosition();
+          setOpen((prev) => !prev);
+        }}
+        aria-expanded={open}
+        className={`flex h-9 items-center gap-1.5 rounded-2xl border px-3 text-xs font-bold transition-all cursor-pointer shrink-0 ${
+          open || activeCount > 0
+            ? "border-amber-400 bg-amber-50/70 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200"
+            : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200"
         }`}
       >
         <span>{label}</span>
-        {hasSelection && (
-          <span className="bg-rose-500 text-white text-[10px] px-1.5 py-0.2 rounded-full font-black shadow-2xs">
-            {selectedCount}
+        {activeCount > 0 && (
+          <span className="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-black text-white leading-none">
+            {activeCount}
           </span>
         )}
-        <ChevronDown 
-          size={14} 
-          className={`transition-transform duration-200 text-zinc-400 ${isOpen ? "rotate-180 text-rose-500" : ""}`} 
+        <ChevronDown
+          size={14}
+          className={`transition-transform duration-150 ${open ? "rotate-180" : ""}`}
         />
       </button>
 
-      {/* Menú Desplegable con Posicionamiento Adaptable */}
-      {isOpen && (
-        <div
-          className={`absolute top-full mt-2 z-[200] min-w-[210px] w-auto max-w-[calc(100vw-2rem)] bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-3xl p-2.5 shadow-2xl animate-in fade-in zoom-in-95 duration-150 text-zinc-900 dark:text-zinc-100 ${alignmentClasses}`}
-        >
-          <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-zinc-400 dark:text-zinc-500 px-3 py-1.5 border-b border-zinc-100 dark:border-zinc-800/80 mb-1">
-            <span>Filtrar por {label}</span>
-            {hasSelection && (
-              <span className="text-rose-500 font-bold">{selectedCount} activo(s)</span>
-            )}
-          </div>
+      {open &&
+        mounted &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[999] bg-transparent"
+            onClick={() => setOpen(false)}
+          >
+            <div
+              style={{
+                position: "fixed",
+                top: coords.top,
+                left: coords.left,
+                width: MENU_WIDTH,
+              }}
+              onClick={(e) => e.stopPropagation()}
+              className="rounded-3xl border border-zinc-200 bg-white p-2 text-zinc-900 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 animate-in fade-in zoom-in-95 duration-150"
+            >
+              <div className="px-3 py-2 text-[10px] font-extrabold uppercase tracking-wider text-zinc-400">
+                Filtrar por {label.toLowerCase()}
+              </div>
 
-          <div className="max-h-60 overflow-y-auto space-y-0.5 custom-scrollbar pr-0.5">
-            {options.map((opt) => {
-              const isSelected = selected.includes(opt.value);
-              return (
-                <button
-                  type="button"
-                  key={opt.value}
-                  onClick={() => handleToggleOption(opt.value)}
-                  className={`w-full flex items-center justify-between px-3 py-2 text-xs font-bold rounded-xl text-left transition-all cursor-pointer ${
-                    isSelected
-                      ? "bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400"
-                      : "text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/80"
-                  }`}
-                >
-                  <span className="truncate pr-2">{opt.label}</span>
-                  {isSelected && (
-                    <Check size={14} className="text-rose-500 flex-shrink-0" />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-    </div>
+              <div className="flex flex-col gap-0.5 max-h-64 overflow-y-auto">
+                {options.map((opt) => {
+                  const isChecked = selected.includes(opt.value);
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => toggleValue(opt.value)}
+                      className={`flex w-full items-center justify-between rounded-2xl px-3 py-2 text-left text-xs font-semibold transition-colors cursor-pointer ${
+                        isChecked
+                          ? "bg-rose-500/10 text-rose-600 dark:text-rose-300"
+                          : "hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      }`}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      {isChecked && <Check size={14} className="shrink-0 text-rose-500" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
   );
-};
+}
