@@ -3,6 +3,38 @@ import { GoogleGenAI, mcpToTool } from "@google/genai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { createClient } from "@supabase/supabase-js";
+
+/* =========================================================
+   🔹 CONFIGURACIÓN DE MODELO Y TARIFAS (USD por 1M tokens)
+========================================================= */
+const MODEL_NAME = "gemini-2.5-flash";
+const TEMPERATURE = 0.2;
+const MAX_HISTORY_TURNS = 8;
+
+const INPUT_PRICE_PER_1M_USD = 0.30;
+const OUTPUT_PRICE_PER_1M_USD = 2.50; // Aplica a salida + pensamiento (thoughts)
+const DEFAULT_USD_TO_COP = 4200;
+
+type ChatTurn = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+/**
+ * Crea un cliente ligero de Supabase para registrar auditoría de tokens desde el servidor.
+ */
+function getAuditSupabaseClient() {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl || !supabaseKey) return null;
+
+  return createClient(supabaseUrl, supabaseKey, {
+    auth: { persistSession: false },
+  });
+}
 
 export async function POST(request: NextRequest) {
   let mcpClient: Client | null = null;
@@ -19,7 +51,18 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { message } = body;
+    const message = typeof body?.message === "string" ? body.message.trim() : "";
+
+    const rawHistory: ChatTurn[] = Array.isArray(body?.history) ? body.history : [];
+    const cleanHistory = rawHistory
+      .filter(
+        (t) =>
+          t &&
+          (t.role === "user" || t.role === "assistant") &&
+          typeof t.content === "string" &&
+          t.content.trim().length > 0
+      )
+      .slice(-MAX_HISTORY_TURNS);
 
     if (!message) {
       return NextResponse.json(
@@ -31,19 +74,17 @@ export async function POST(request: NextRequest) {
     // 1. Conectar con el servidor MCP de n8n
     mcpClient = new Client({
       name: "lehanastudio-reportes",
-      version: "1.0.0",
+      version: "1.4.0",
     });
 
     const url = new URL(mcpUrl);
     try {
-      // n8n MCP Trigger v2 usa Streamable HTTP por defecto
       await mcpClient.connect(new StreamableHTTPClientTransport(url));
     } catch {
-      // Fallback a SSE si tu versión de n8n expone endpoint /sse
       await mcpClient.connect(new SSEClientTransport(url));
     }
 
-    // 2. Inicializar Gemini
+    // 2. Fecha y día en hora Colombia
     const ai = new GoogleGenAI({ apiKey });
 
     const now = new Date();
@@ -60,50 +101,111 @@ export async function POST(request: NextRequest) {
     }).format(now);
 
     const systemInstruction = `
-Eres la Inteligencia Artificial analista de negocios de Lehana Studio CRM.
-FECHA ACTUAL: ${diaSemana}, ${fechaISO}.
+Eres la Inteligencia Artificial analista de negocios y finanzas de Lehana Studio CRM.
+FECHA ACTUAL: ${diaSemana}, ${fechaISO} (Moneda: COP, Sedes: Marquetalia, Buga, Santa Marta).
 
 REGLAS CRÍTICAS:
-1. NUNCA le preguntes al usuario qué día es hoy ni le pidas confirmaciones de fecha; usa SIEMPRE ${fechaISO} como "hoy".
-2. HORA EXACTA DE SUPABASE (SIN CONVERSIÓN DE ZONA HORARIA): Las horas en la base de datos ('appointment_at') ya están guardadas en la hora local real del estudio (aunque tengan sufijo +00/UTC). NUNCA uses 'AT TIME ZONE' ni restes/sumes horas.
-   - Para filtrar por fecha usa: WHERE appointment_at::date = '${fechaISO}'
-   - Para mostrar la hora de la cita, extrae la hora tal cual aparece en el timestamp (ej. si en la BD dice '14:00:00+00', respóndelo exactamente como 2:00 PM / 14:00, nunca 9:00 AM).
-3. Usa siempre la herramienta SQL del MCP para consultar los datos reales antes de responder. Nunca inventes cifras ni nombres.
-4. Cuando cuentes clientes únicos, usa COUNT(DISTINCT celular) o agrupa por cliente para no contar dos veces a la misma persona si tiene varios servicios el mismo día.
-5. Si te piden ingresos o ventas, recuerda que 'price_final' en 'appointments' es de tipo text (haz cast: NULLIF(price_final, '')::numeric) y revisa también 'price', 'descuento' y la tabla 'payments' o 'expenses' según corresponda.
-6. Si te piden identificar clientes inactivos o que no han vuelto a agendar, cruza 'appointments' con 'clients' y muestra sus nombres y teléfonos ('full_phone' o 'celular').
-7. Responde siempre de forma amable, ejecutiva y organizada con listas o tablas en Markdown.
-    `;
+1. NUNCA le preguntes al usuario qué día es hoy ni pidas confirmaciones de fecha; usa SIEMPRE ${fechaISO} como "hoy".
+2. HORA EXACTA DE SUPABASE (SIN CONVERSIÓN DE ZONA HORARIA): 'appointment_at' ya está en hora local de Colombia aunque muestre +00/UTC. NUNCA uses 'AT TIME ZONE' ni restes/sumes horas.
+3. Usa SIEMPRE la herramienta SQL del MCP antes de responder. Ejecuta ÚNICAMENTE SELECT o WITH. Nunca inventes cifras.
+4. COMISIONES POR ESPECIALISTA Y SERVICIO (NO USAR 50% FIJO):
+   - Consulta siempre 'app_users' (name, comision_base, excepciones_comision) y cruza con 'appointments.especialista' y 'appointments.servicio'.
+   - Nunca selecciones ni muestres 'password'.
+   - 'excepciones_comision' contiene excepciones por palabra clave de servicio (ej. '{"Dermapen": 40}' aplica a servicios como "Facial Dermapen"). Si el servicio incluye esa clave (sin importar mayúsculas/tildes), usa ese % para la especialista; si no, usa 'comision_base' (Leslie Gutierrez = 100, demás = 50 por defecto).
+   - Lehana Studio es Leslie: si comision_pct >= 100, el estudio recibe el 100% del monto; si es menor (ej. 40%), la especialista recibe 40% y Lehana Studio recibe el restante (60%).
+   - Estados válidos para ingresos: ('FINALIZADO', 'Cita pagada', 'Finalizado', 'CITA PAGADA').
+   - Monto base por cita: COALESCE(NULLIF(regexp_replace(COALESCE(price_final, price::text, '0'), '[^0-9.-]', '', 'g'), '')::numeric, 0).
+5. GASTOS Y BALANCE:
+   - Gastos del período: SUM(valor) en 'expenses' por 'fecha'.
+   - Balance final: ingresos_estudio - gastos_periodo.
+   - Menciona 'recurring_expenses' por separado como referencia.
+6. CONTEO DE CLIENTES (por teléfono): usa COUNT(DISTINCT COALESCE(NULLIF(TRIM(full_phone), ''), NULLIF(TRIM(celular), ''), LOWER(TRIM(cliente)))).
+7. Usa el historial previo solo para resolver referencias, respaldando siempre los números con SQL.
+8. Responde de forma amable, ejecutiva y clara con tablas o listas en Markdown.
+    `.trim();
 
-    // 3. Ejecutar Gemini con acceso automático a las herramientas del MCP
+    // 3. Construir contenido con historial si existe
+    const historyBlock =
+      cleanHistory.length > 0
+        ? "Historial reciente:\n" +
+          cleanHistory
+            .map((t) => `${t.role === "assistant" ? "Asistente" : "Dueña"}: ${t.content.trim()}`)
+            .join("\n") +
+          "\n\n"
+        : "";
+
+    const contents = `${historyBlock}Consulta actual: ${message}`;
+
+    // 4. Ejecutar Gemini con herramientas MCP
     const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: message,
+      model: MODEL_NAME,
+      contents,
       config: {
         systemInstruction,
-        temperature: 0.2,
+        temperature: TEMPERATURE,
         tools: [mcpToTool(mcpClient)],
       },
     });
 
-    // 4. Extraer conteo de tokens
+    // 5. Extraer tokens y calcular costo exacto de la consulta
     const usage = response.usageMetadata;
+    const inputTokens = usage?.promptTokenCount ?? 0;
+    const outputTokens = usage?.candidatesTokenCount ?? 0;
+    const thoughtTokens = usage?.thoughtsTokenCount ?? 0;
+    const totalTokens =
+      usage?.totalTokenCount ?? inputTokens + outputTokens + thoughtTokens;
+
+    const usdToCopRate = Number(process.env.AI_USD_TO_COP) || DEFAULT_USD_TO_COP;
+
+    const inputCostUsd = (inputTokens / 1_000_000) * INPUT_PRICE_PER_1M_USD;
+    const outputAndThoughtCostUsd =
+      ((outputTokens + thoughtTokens) / 1_000_000) * OUTPUT_PRICE_PER_1M_USD;
+
+    const totalCostUsd = Number((inputCostUsd + outputAndThoughtCostUsd).toFixed(6));
+    const totalCostCop = Number((totalCostUsd * usdToCopRate).toFixed(2));
+
     const tokensInfo = {
-      entrada: usage?.promptTokenCount ?? 0,
-      salida: usage?.candidatesTokenCount ?? 0,
-      pensamiento: usage?.thoughtsTokenCount ?? 0,
-      total: usage?.totalTokenCount ?? 0,
+      entrada: inputTokens,
+      salida: outputTokens,
+      pensamiento: thoughtTokens,
+      total: totalTokens,
+      costo_usd: totalCostUsd,
+      costo_cop: totalCostCop,
     };
 
     console.log(
-      `[Gemini MCP Tokens] Entrada: ${tokensInfo.entrada} | Salida: ${tokensInfo.salida} | Pensamiento: ${tokensInfo.pensamiento} | Total: ${tokensInfo.total}`
+      `[Gemini MCP] Tokens: ${totalTokens} (In: ${inputTokens} | Out: ${outputTokens} | Think: ${thoughtTokens}) -> $${totalCostUsd} USD (~$${totalCostCop} COP)`
     );
 
-    const aiTextOutput = response.text || "No fue posible generar una respuesta analítica.";
+    // 6. Guardar bitácora en Supabase sin bloquear el chat si falla
+    const supabaseAudit = getAuditSupabaseClient();
+    if (supabaseAudit) {
+      const { error: logError } = await supabaseAudit.from("ai_usage_logs").insert([
+        {
+          fecha_colombia: fechaISO,
+          model: MODEL_NAME,
+          user_query: message,
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          thought_tokens: thoughtTokens,
+          total_tokens: totalTokens,
+          cost_usd: totalCostUsd,
+          cost_cop: totalCostCop,
+        },
+      ]);
+
+      if (logError) {
+        console.warn("No se pudo guardar el log de uso de IA en Supabase:", logError.message);
+      }
+    }
+
+    const aiTextOutput =
+      response.text || "No fue posible generar una respuesta analítica.";
 
     return NextResponse.json({
       output: aiTextOutput,
       tokens: tokensInfo,
+      fechaISO,
     });
   } catch (error: any) {
     console.error("Error en API Route de IA con MCP:", error);
@@ -112,7 +214,6 @@ REGLAS CRÍTICAS:
       { status: 500 }
     );
   } finally {
-    // 5. Cerrar siempre la conexión MCP al terminar la petición
     if (mcpClient) {
       await mcpClient.close().catch(() => {});
     }
