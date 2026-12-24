@@ -126,6 +126,13 @@ export default function ReservationDetails({
   const [showHistory, setShowHistory] = useState(false);
   const [isAuthorized, setIsAuthorized] = useState(false);
   const [showCancelMenu, setShowCancelMenu] = useState(false);
+  const [sendCancellationWhatsapp, setSendCancellationWhatsapp] = useState(true);
+
+  const [pendingStatusChange, setPendingStatusChange] = useState<{
+    targetStatus: string;
+    ids: number[];
+    countText: string;
+  } | null>(null);
 
   const [dialog, setDialog] = useState<{
     isOpen: boolean;
@@ -550,39 +557,15 @@ export default function ReservationDetails({
       return;
     }
 
+    const ids = selectedServices.map((s) => s.id).filter(Boolean);
     const countText =
       selectedServices.length === associatedServices.length && associatedServices.length > 1
         ? `todos los servicios (${selectedServices.length})`
         : `${selectedServices.length} servicio(s) seleccionado(s)`;
 
-    showConfirm(
-      "Confirmar Cambio de Estado",
-      `¿Deseas cambiar el estado de ${countText} a '${targetStatus}'?`,
-      async () => {
-        setIsSubmitting(true);
-        setShowCancelMenu(false);
-        try {
-          const res = await fetch("/api/bookings/cancel", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              appointmentId: selectedServices[0].id,
-              appointmentIds: selectedServices.map((s) => s.id),
-              estado: targetStatus,
-            }),
-          });
-          if (!res.ok) throw new Error();
-          onSuccess?.();
-          router.refresh();
-          closeReservationDrawer();
-        } catch (error) {
-          showAlert("Error", "Ocurrió un error al actualizar el estado.");
-        } finally {
-          setIsSubmitting(false);
-        }
-      },
-      "warning"
-    );
+    setShowCancelMenu(false);
+    setSendCancellationWhatsapp(targetStatus === "Cita cancelada");
+    setPendingStatusChange({ targetStatus, ids, countText });
   };
 
   /* ELIMINAR SERVICIOS SELECCIONADOS (O TODA LA RESERVA SI TODOS ESTÁN MARCADOS) */
@@ -1043,6 +1026,83 @@ export default function ReservationDetails({
         onConfirm={dialog.onConfirm}
         onClose={() => setDialog((prev) => ({ ...prev, isOpen: false }))}
       />
+      {pendingStatusChange && (
+      <div className="fixed inset-0 z-[160] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+        <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-zinc-900 p-6 shadow-2xl border border-zinc-200 dark:border-zinc-800 space-y-4">
+          <h3 className="text-base font-extrabold">Confirmar Cambio de Estado</h3>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            ¿Deseas cambiar el estado de {pendingStatusChange.countText} a &apos;{pendingStatusChange.targetStatus}&apos;?
+          </p>
+
+          {pendingStatusChange.targetStatus === "Cita cancelada" && (
+            <button
+              type="button"
+              onClick={() => setSendCancellationWhatsapp((prev) => !prev)}
+              className="w-full flex items-center justify-between p-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400 cursor-pointer"
+            >
+              <span className="text-xs font-extrabold">
+                Enviar aviso de cancelación por WhatsApp
+              </span>
+              <span
+                className={`w-9 h-5 rounded-full relative transition-colors ${
+                  sendCancellationWhatsapp ? "bg-rose-500" : "bg-zinc-300 dark:bg-zinc-700"
+                }`}
+              >
+                <span
+                  className={`block w-4 h-4 bg-white rounded-full transition-transform mt-0.5 ${
+                    sendCancellationWhatsapp ? "translate-x-4.5" : "translate-x-0.5"
+                  }`}
+                />
+              </span>
+            </button>
+          )}
+
+          <div className="flex gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => setPendingStatusChange(null)}
+              className="flex-1 py-2.5 px-4 text-xs font-bold bg-zinc-100 dark:bg-zinc-800 rounded-2xl cursor-pointer"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={async () => {
+                const { targetStatus, ids } = pendingStatusChange;
+                setPendingStatusChange(null);
+                setIsSubmitting(true);
+                try {
+                  const res = await fetch("/api/bookings/cancel", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      appointmentId: ids[0],
+                      appointmentIds: ids,
+                      estado: targetStatus,
+                      notifyWhatsapp:
+                        targetStatus === "Cita cancelada" ? sendCancellationWhatsapp : false,
+                    }),
+                  });
+                  if (!res.ok) throw new Error();
+                  onSuccess?.();
+                  router.refresh();
+                  closeReservationDrawer();
+                } catch {
+                  showAlert("Error", "Ocurrió un error al actualizar el estado.");
+                } finally {
+                  setIsSubmitting(false);
+                }
+              }}
+              className="flex-1 py-2.5 px-4 text-xs font-bold bg-rose-500 hover:bg-rose-600 text-white rounded-2xl cursor-pointer"
+            >
+              Confirmar
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
     </div>
+    
   );
 }

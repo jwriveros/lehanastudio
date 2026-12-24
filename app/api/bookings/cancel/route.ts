@@ -1,13 +1,53 @@
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabaseClient";
 
+const DEFAULT_COUNTRY_CODE = "57";
+
+function formatAppointmentDateTime(rawDateStr?: string | null) {
+  if (!rawDateStr) {
+    return { fechaConHora: "", hora: "" };
+  }
+  const normalized = String(rawDateStr).replace(" ", "T");
+  const dateObj = new Date(normalized);
+  if (isNaN(dateObj.getTime())) {
+    return { fechaConHora: String(rawDateStr), hora: "" };
+  }
+
+  const soloFecha = dateObj.toLocaleDateString("es-CO", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+
+  const hora = dateObj
+    .toLocaleTimeString("es-CO", {
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+      timeZone: "UTC",
+    })
+    .toUpperCase();
+
+  return {
+    fechaConHora: `${soloFecha} a las ${hora}`,
+    hora,
+  };
+}
+
 export async function POST(request: Request) {
   try {
     const payload = await request.json();
-    // Aceptamos appointmentIds (arreglo de servicios seleccionados) o appointmentId individual
-    const { appointmentId, appointmentIds, estado } = payload;
+    const {
+      appointmentId,
+      appointmentIds,
+      estado,
+      notifyWhatsapp = true,
+    } = payload;
 
     const targetStatus = estado || "Cita cancelada";
+    const shouldNotify = Boolean(notifyWhatsapp);
 
     if (!supabaseAdmin) {
       return NextResponse.json(
@@ -26,10 +66,9 @@ export async function POST(request: Request) {
       );
     }
 
-    // 1. Buscamos la cita de referencia para validar existencia y datos de notificación
     const { data: current, error: fetchError } = await supabaseAdmin
       .from("appointments")
-      .select("appointment_id, cliente, celular, servicio, especialista, appointment_at, indicativo")
+      .select("appointment_id, cliente, celular, servicio, especialista, appointment_at, indicativo, sede")
       .eq("id", referenceId)
       .single();
 
@@ -48,8 +87,6 @@ export async function POST(request: Request) {
       updated_at: new Date().toISOString(),
     };
 
-    // 2. Si recibimos una selección específica de checkboxes (appointmentIds), actualizamos SOLO esos IDs.
-    //    De lo contrario, aplicamos el respaldo por celular + mismo día o groupId.
     let updateQuery = supabaseAdmin.from("appointments").update(updateData);
 
     if (hasArrayIds) {
@@ -82,36 +119,59 @@ export async function POST(request: Request) {
       );
     }
 
-    // 3. Notificar a n8n para avisar al cliente
-    if (process.env.N8N_WEBHOOK_URL && updatedRows && updatedRows.length > 0) {
+    const isCancelledStatus = targetStatus.trim().toLowerCase() === "cita cancelada";
+    let whatsappSent = false;
+
+    if (process.env.N8N_WEBHOOK_URL && updatedRows && updatedRows.length > 0 && isCancelledStatus && shouldNotify) {
       try {
+        const contactRow =
+          updatedRows.find((r: any) => String(r.celular || "").replace(/\D/g, "").length > 0) ||
+          updatedRows[0];
         const mainAppt = updatedRows[0];
-        const rawPhone = String(mainAppt.celular || "").replace(/\D/g, "");
-        const rawIndicativo = String(mainAppt.indicativo || "57").replace(/\D/g, "");
+        const rawPhone = String(contactRow.celular || "").replace(/\D/g, "");
+        const rawIndicativo = String(contactRow.indicativo || DEFAULT_COUNTRY_CODE).replace(/\D/g, "");
         const fullPhone = `+${rawIndicativo}${rawPhone}`;
+
+        const { fechaConHora, hora } = formatAppointmentDateTime(mainAppt.appointment_at);
+
+        const detalleServicios = updatedRows
+          .map((row: any) => {
+            const rowTime = formatAppointmentDateTime(row.appointment_at).hora;
+            const esp = row.especialista ? ` - ${row.especialista}` : "";
+            return `• ${row.servicio}${rowTime ? ` (${rowTime}${esp})` : esp}`;
+          })
+          .join(" | ");
 
         await fetch(process.env.N8N_WEBHOOK_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            action: "STATUS_CHANGED",
+            action: "CANCELLED",
             nuevoEstado: targetStatus,
-            customerName: mainAppt.cliente,
+            status: targetStatus,
+            customerName: contactRow.cliente || mainAppt.cliente,
             customerPhone: fullPhone,
             servicio: mainAppt.servicio,
+            detalleServicios,
+            totalServicios: updatedRows.length,
             especialista: mainAppt.especialista,
+            sede: mainAppt.sede || current.sede,
             appointmentId: mainAppt.id,
+            appointmentIds: updatedRows.map((r: any) => r.id),
             groupId: mainAppt.appointment_id,
-            fecha: mainAppt.appointment_at,
+            fecha: fechaConHora || mainAppt.appointment_at,
+            hora,
           }),
         });
+        whatsappSent = true;
       } catch (webhookError) {
-        console.error("❌ Error enviando a n8n:", webhookError);
+        console.error("❌ Error enviando cancelación a n8n:", webhookError);
       }
     }
 
     return NextResponse.json({
       success: true,
+      whatsappSent,
       message: `Se actualizaron ${updatedRows?.length || 0} servicio(s) a '${targetStatus}'.`,
       updatedCount: updatedRows?.length || 0,
     });
