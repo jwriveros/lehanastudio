@@ -9,530 +9,879 @@ import {
 } from "date-fns";
 import { es } from "date-fns/locale";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Camera, Loader2 } from "lucide-react";
-import { toast } from "sonner";
 import { supabase } from "@/lib/supabaseClient";
 import AgendaEventCard from "./AgendaEventCard";
 import type { CalendarAppointment } from "./types";
-import type { SpecialistQuickItem } from "./AgendaHeader";
 
-type SpecialistRow = SpecialistQuickItem;
-
-type FreeSlot = {
-  start: Date;
-  end: Date;
-  minutes: number;
+/* =========================
+   TIPOS DE DATOS
+========================= */
+type TooltipInfo = {
+  cliente: string;
+  servicio: string;
+  estado?: string;
+  hora?: string;
+  especialista?: string;
 };
 
+interface SpecialistRow {
+  id?: string;
+  name: string;
+  shortTitle: string;
+  horario_semanal?: any;
+}
+
+interface SpecialistOverrideRow {
+  id: number | string;
+  specialist_id?: string | null;
+  especialista?: string | null;
+  date: string; // "YYYY-MM-DD"
+  type: string; // "blocked" | "assigned_sede" | etc.
+  reason?: string | null;
+  start_time?: string | null; // Ej: "09:00:00"
+  end_time?: string | null;   // Ej: "19:00:00"
+  sede?: string | null;
+}
+
+/* =========================
+   CONFIGURACIÓN DE LA REJILLA
+   (Conserva medidas visuales originales)
+========================= */
 const START_HOUR = 7;
 const END_HOUR = 22;
 const SLOT_MINUTES = 30;
-const SLOT_HEIGHT = 36;
-const AVAILABILITY_SLOT_HEIGHT = 22; // Alto compacto para el modo Disponibilidad
-const LABEL_COL_WIDTH = 190;
-const DAY_COL_WIDTH = 220;
-const BLOCK2_START_DAY_INDEX = 4; // Viernes
-const STORAGE_BUCKET = "especialistas";
+const SLOT_HEIGHT_NORMAL = 52;
+const SLOT_HEIGHT_COMPACT = 34;
+const HEADER_HEIGHT = 72;
+const VISUAL_GAP = 2;
+const TIME_COL_WIDTH = 64;
+const DAY_MIN_WIDTH = 340; // Ancho original conservado por día
+const BLOCK2_START_DAY_INDEX = 4; // Viernes (0=Lun .. 4=Vie)
+
+// Última hora máxima permitida para mostrar disponibilidad (18 * 60 = 6:00 PM inclusive)
+const MAX_LAST_SLOT_MINUTES = 18 * 60;
+const DEFAULT_OPEN_MINUTES = 9 * 60; // 9:00 AM por defecto si no hay inicio explícito
+
+// Respeta horario_semanal de app_users en Modo Disponibilidad
+const RESPECT_WEEKLY_SCHEDULE_IN_AVAILABILITY = true;
+
+// Si es true, sombrea sutilmente los bloqueos de specialist_overrides también en vista normal
+const SHOW_BLOCKS_IN_NORMAL_MODE = true;
 
 const FALLBACK_SPECIALISTS: SpecialistRow[] = [
-  { id: "leslie", name: "Leslie Gutierrez", color: "#9F7AEA", avatar_url: null },
-  { id: "nary", name: "Nary Cabrales", color: "#4FD1C5", avatar_url: null },
-  { id: "andrea", name: "Andrea Garcia", color: "#F6AD55", avatar_url: null },
+  { name: "Leslie Gutierrez", shortTitle: "Leslie" },
+  { name: "Nary Cabrales", shortTitle: "Nary" },
+  { name: "Andrea Garcia", shortTitle: "Andrea" },
 ];
 
-function getInitials(name: string): string {
-  return name
-    .split(" ")
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() || "")
-    .join("");
+const DAYS_KEYS_ES = [
+  "domingo",
+  "lunes",
+  "martes",
+  "miercoles",
+  "jueves",
+  "viernes",
+  "sabado",
+];
+
+/* =========================
+   FUNCIONES AUXILIARES
+========================= */
+
+function normalizeText(value: unknown): string {
+  return String(value || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
 }
 
-/**
- * Identifica citas que no bloquean agenda (canceladas, anuladas o no presentadas)
- * para que cuenten como huecos disponibles en el modo Disponibilidad.
- */
-function isInactiveStatus(estado?: string | null): boolean {
-  const st = String(estado || "").toLowerCase();
+function getShortSpecialistTitle(fullName: string): string {
+  const clean = String(fullName || "").trim();
+  if (!clean) return "Esp.";
+
+  const firstWord = clean.split(/\s+/)[0];
+  if (normalizeText(firstWord) === "yucelis") return "Yuce";
+
+  return firstWord.length > 9 ? `${firstWord.slice(0, 8)}.` : firstWord;
+}
+
+function isInactiveAppointment(item: CalendarAppointment): boolean {
+  const st = normalizeText(item.raw?.estado);
   return (
     st.includes("cancelad") ||
-    st.includes("anulado") ||
-    st.includes("no se present") ||
-    st.includes("no asist")
+    st.includes("no se presento") ||
+    st.includes("anulad")
   );
 }
 
-/**
- * Calcula los huecos libres de un día restando citas activas
- * (ignora canceladas, anuladas o "no se presentó").
- */
-function buildFreeSlotsForDay(
-  day: Date,
-  dayAppts: CalendarAppointment[],
-  startHour = START_HOUR,
-  endHour = END_HOUR,
-  stepMinutes = SLOT_MINUTES
-): FreeSlot[] {
-  const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate(), startHour, 0, 0);
-  const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate(), endHour, 0, 0);
+function safeParseSchedule(rawSchedule: any): Record<string, any> | null {
+  if (!rawSchedule) return null;
+  let current = rawSchedule;
 
-  const busy = dayAppts
-    .filter((a) => !isInactiveStatus(a.raw?.estado))
-    .map((a) => ({
-      start: new Date(Math.max(a.start.getTime(), dayStart.getTime())),
-      end: new Date(Math.min(a.end.getTime(), dayEnd.getTime())),
-    }))
-    .filter((b) => b.end > b.start)
-    .sort((a, b) => a.start.getTime() - b.start.getTime());
-
-  const free: FreeSlot[] = [];
-  let cursor = dayStart;
-
-  for (const block of busy) {
-    if (block.start > cursor) {
-      const minutes = Math.round((block.start.getTime() - cursor.getTime()) / 60000);
-      if (minutes >= stepMinutes) {
-        free.push({ start: new Date(cursor), end: new Date(block.start), minutes });
+  while (typeof current === "string") {
+    const trimmed = current.trim();
+    if (!trimmed) return null;
+    try {
+      const unquoted =
+        trimmed.startsWith('"') && trimmed.endsWith('"')
+          ? trimmed.slice(1, -1).replace(/\\"/g, '"')
+          : trimmed;
+      current = JSON.parse(unquoted);
+    } catch {
+      try {
+        current = JSON.parse(trimmed);
+      } catch {
+        return null;
       }
     }
-    if (block.end > cursor) {
-      cursor = block.end;
-    }
   }
 
-  if (dayEnd > cursor) {
-    const minutes = Math.round((dayEnd.getTime() - cursor.getTime()) / 60000);
-    if (minutes >= stepMinutes) {
-      free.push({ start: new Date(cursor), end: new Date(dayEnd), minutes });
-    }
-  }
-
-  return free;
+  return typeof current === "object" && current !== null ? current : null;
 }
 
+/**
+ * Convierte cadenas "HH:mm" o "HH:mm:ss" (ej. "18:00" o "19:00:00") a minutos del día.
+ */
+function timeStrToMinutes(timeStr?: string | null, fallback = 0): number {
+  if (!timeStr) return fallback;
+  const clean = String(timeStr).trim().split(" ")[0].split("T").pop() || "";
+  const parts = clean.split(":");
+  const hh = parseInt(parts[0], 10);
+  const mm = parseInt(parts[1] || "0", 10);
+  if (Number.isNaN(hh)) return fallback;
+  return hh * 60 + (Number.isNaN(mm) ? 0 : mm);
+}
+
+/**
+ * Evalúa si la HORA DE INICIO del slot está dentro del horario de la especialista,
+ * incluyendo la hora exacta de cierre (ej. si fin = "18:00", las 6:00 PM SÍ entra)
+ * y respetando el tope máximo general de las 6:00 PM (MAX_LAST_SLOT_MINUTES).
+ */
+function isWithinSpecialistSchedule(
+  scheduleObj: Record<string, any> | null,
+  dayDate: Date,
+  slotStartMinutes: number
+): boolean {
+  // Nunca mostrar disponibilidad más allá del tope máximo configurado (6:00 PM)
+  if (slotStartMinutes > MAX_LAST_SLOT_MINUTES) return false;
+
+  if (!RESPECT_WEEKLY_SCHEDULE_IN_AVAILABILITY || !scheduleObj) {
+    return slotStartMinutes >= DEFAULT_OPEN_MINUTES;
+  }
+  if (Object.keys(scheduleObj).length === 0) {
+    return slotStartMinutes >= DEFAULT_OPEN_MINUTES;
+  }
+
+  const dayKey = DAYS_KEYS_ES[dayDate.getDay()];
+  const dayConfig = scheduleObj[dayKey];
+
+  if (!dayConfig) return false;
+  if (dayConfig.estado && String(dayConfig.estado).toLowerCase() !== "abierto") {
+    return false;
+  }
+
+  const openMin = timeStrToMinutes(dayConfig.inicio, DEFAULT_OPEN_MINUTES);
+  const rawCloseMin = timeStrToMinutes(dayConfig.fin, MAX_LAST_SLOT_MINUTES);
+  const effectiveCloseMin = Math.min(rawCloseMin, MAX_LAST_SLOT_MINUTES);
+
+  // `<=` permite que si el cierre es 18:00 (6:00 PM), aparezca disponible el turno de las 6:00 PM
+  return slotStartMinutes >= openMin && slotStartMinutes <= effectiveCloseMin;
+}
+
+/**
+ * Verifica si un bloque de tiempo está bloqueado en `specialist_overrides`
+ * (ya sea por `type === "blocked"` o por estar asignada a otra sede distinta).
+ */
+function getSlotOverrideBlock(params: {
+  overrides: SpecialistOverrideRow[];
+  specialist: SpecialistRow;
+  dateStr: string;
+  slotStartMin: number;
+  slotEndMin: number;
+  sedeFilter?: string;
+}): SpecialistOverrideRow | null {
+  const { overrides, specialist, dateStr, slotStartMin, slotEndMin, sedeFilter } =
+    params;
+  if (!overrides || overrides.length === 0) return null;
+
+  const spNorm = normalizeText(specialist.name);
+  const activeSedeNorm =
+    sedeFilter && normalizeText(sedeFilter) !== "todas"
+      ? normalizeText(sedeFilter)
+      : "";
+
+  for (const rule of overrides) {
+    if (rule.date !== dateStr) continue;
+
+    const matchesId =
+      Boolean(specialist.id && rule.specialist_id) &&
+      String(specialist.id) === String(rule.specialist_id);
+    const matchesName =
+      Boolean(rule.especialista) && normalizeText(rule.especialista) === spNorm;
+
+    if (!matchesId && !matchesName) continue;
+
+    const bStartMin = timeStrToMinutes(rule.start_time, 0);
+    const bEndMin = timeStrToMinutes(rule.end_time, 24 * 60);
+
+    // Hay solapamiento si el inicio del slot es menor al fin del bloqueo y el fin del slot es mayor al inicio
+    const overlapsTime = slotStartMin < bEndMin && slotEndMin > bStartMin;
+    if (!overlapsTime) continue;
+
+    const ruleType = normalizeText(rule.type);
+
+    // 1. Bloqueo directo de agenda (ej. festivos, permisos, horas no disponibles)
+    if (ruleType === "blocked") {
+      return rule;
+    }
+
+    // 2. Si hay filtro de sede activo y la especialista fue asignada a OTRA sede en ese horario
+    if (
+      activeSedeNorm &&
+      ruleType === "assigned_sede" &&
+      rule.sede &&
+      normalizeText(rule.sede) !== activeSedeNorm
+    ) {
+      return rule;
+    }
+  }
+
+  return null;
+}
+
+/* =========================
+   COMPONENTE PRINCIPAL
+========================= */
 export default function WeeklyAgendaGrid({
   appointments = [],
   currentDate = new Date(),
+  tooltip,
   onViewDetails,
   onCreateFromSlot,
   specialistFilter = [],
+  sedeFilter,
   weekBlock = "block1",
-  onSpecialistsLoaded,
-  jumpToSpecialistId = "all",
-  jumpTick = 0,
   availabilityOnly = false,
+  specialists: externalSpecialists,
 }: {
   appointments: CalendarAppointment[];
   currentDate: Date;
+  tooltip?: TooltipInfo;
   onViewDetails?: (appt: CalendarAppointment) => void;
   onCreateFromSlot?: (data: { especialista: string; start: Date }) => void;
   specialistFilter?: string[];
+  sedeFilter?: string;
   weekBlock?: "block1" | "block2";
-  onSpecialistsLoaded?: (list: SpecialistQuickItem[]) => void;
-  jumpToSpecialistId?: string;
-  jumpTick?: number;
   availabilityOnly?: boolean;
+  specialists?: Array<{ id?: string; name: string; role?: string; horario_semanal?: any }>;
 }) {
   const [now, setNow] = useState<Date>(() => new Date());
-  const [specialists, setSpecialists] = useState<SpecialistRow[]>(FALLBACK_SPECIALISTS);
-  const [uploadingId, setUploadingId] = useState<string | null>(null);
+  const [dbSpecialists, setDbSpecialists] =
+    useState<SpecialistRow[]>(FALLBACK_SPECIALISTS);
+  const [overrides, setOverrides] = useState<SpecialistOverrideRow[]>([]);
 
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const verticalContainerRef = useRef<HTMLDivElement | null>(null);
-  const dayHeaderRefs = useRef<Array<HTMLDivElement | null>>([]);
-  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const dayRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const hasMountedRef = useRef(false);
 
+  // 1. Reloj para indicador de hora actual
   useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 60_000);
-    return () => clearInterval(t);
+    const interval = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(interval);
   }, []);
 
-  // Sincronizar especialistas con rol ESPECIALISTA desde app_users y notificar a AgendaHeader
+  // 2. Carga dinámica de especialistas desde `app_users`
   useEffect(() => {
-    let active = true;
-    (async () => {
+    let isMounted = true;
+
+    async function loadSpecialists() {
+      // Aunque recibamos externalSpecialists sin horario_semanal, consultamos app_users
+      // para asegurarnos de tener siempre `id` y `horario_semanal` actualizados.
       const { data, error } = await supabase
         .from("app_users")
-        .select("id, name, color, role, avatar_url")
+        .select("id, name, role, horario_semanal")
         .eq("role", "ESPECIALISTA")
         .order("name", { ascending: true });
 
-      if (!active) return;
-      if (!error && data && data.length > 0) {
-        const mapped: SpecialistRow[] = data.map((u: any) => ({
-          id: u.id,
-          name: u.name,
-          color: u.color || "#f43f5e",
-          avatar_url: u.avatar_url || null,
-        }));
-        setSpecialists(mapped);
-        onSpecialistsLoaded?.(mapped);
-      } else {
-        onSpecialistsLoaded?.(FALLBACK_SPECIALISTS);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [onSpecialistsLoaded]);
+      if (!isMounted) return;
 
-  const validDate =
-    currentDate instanceof Date && !isNaN(currentDate.getTime()) ? currentDate : new Date();
-  const weekStart = startOfWeek(validDate, { weekStartsOn: 1 });
+      if (!error && data && data.length > 0) {
+        const mapped: SpecialistRow[] = data
+          .filter((row) => row.name && String(row.name).trim().length > 0)
+          .map((row) => ({
+            id: row.id,
+            name: String(row.name).trim(),
+            shortTitle: getShortSpecialistTitle(String(row.name)),
+            horario_semanal: safeParseSchedule(row.horario_semanal),
+          }));
+
+        if (mapped.length > 0) {
+          setDbSpecialists(mapped);
+          return;
+        }
+      }
+
+      // Respaldo si el padre envió especialistas y falló la red
+      if (Array.isArray(externalSpecialists) && externalSpecialists.length > 0) {
+        const mapped = externalSpecialists
+          .filter(
+            (u) => !u.role || String(u.role).toUpperCase() === "ESPECIALISTA"
+          )
+          .map((u) => ({
+            id: u.id,
+            name: u.name,
+            shortTitle: getShortSpecialistTitle(u.name),
+            horario_semanal: safeParseSchedule(u.horario_semanal),
+          }));
+        if (mapped.length > 0) setDbSpecialists(mapped);
+      }
+    }
+
+    loadSpecialists();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [externalSpecialists]);
+
+  const validCurrentDate =
+    currentDate instanceof Date && !isNaN(currentDate.getTime())
+      ? currentDate
+      : new Date();
+
+  const weekStart = startOfWeek(validCurrentDate, { weekStartsOn: 1 });
   const days = useMemo(
     () => Array.from({ length: 7 }).map((_, i) => addDays(weekStart, i)),
     [weekStart]
   );
 
-  // Salto rápido horizontal con Lunes-Jueves / Viernes-Domingo
+  const weekStartStr = format(days[0], "yyyy-MM-dd");
+  const weekEndStr = format(days[6], "yyyy-MM-dd");
+
+  // 3. Carga automática de bloqueos y novedades (`specialist_overrides`) para la semana visible
   useEffect(() => {
-    const container = scrollRef.current;
+    let isMounted = true;
+
+    async function loadWeekOverrides() {
+      const { data, error } = await supabase
+        .from("specialist_overrides")
+        .select(
+          "id, specialist_id, especialista, date, type, reason, start_time, end_time, sede"
+        )
+        .gte("date", weekStartStr)
+        .lte("date", weekEndStr);
+
+      if (!isMounted) return;
+      if (!error && Array.isArray(data)) {
+        setOverrides(data as SpecialistOverrideRow[]);
+      }
+    }
+
+    loadWeekOverrides();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [weekStartStr, weekEndStr, appointments]);
+
+  // 4. Desplazamiento horizontal rápido entre Lunes-Jueves (block1) y Viernes-Domingo (block2)
+  useEffect(() => {
+    const container = scrollContainerRef.current;
     if (!container) return;
+
+    const behavior: ScrollBehavior = hasMountedRef.current ? "smooth" : "auto";
+    hasMountedRef.current = true;
+
     if (weekBlock === "block1") {
-      container.scrollTo({ left: 0, behavior: "smooth" });
+      container.scrollTo({ left: 0, behavior });
       return;
     }
-    const fridayEl = dayHeaderRefs.current[BLOCK2_START_DAY_INDEX];
+
+    const fridayEl = dayRefs.current[BLOCK2_START_DAY_INDEX];
     if (fridayEl) {
-      container.scrollTo({
-        left: Math.max(0, fridayEl.offsetLeft - LABEL_COL_WIDTH),
-        behavior: "smooth",
-      });
+      const targetLeft = Math.max(0, fridayEl.offsetLeft - TIME_COL_WIDTH);
+      container.scrollTo({ left: targetLeft, behavior });
     }
-  }, [weekBlock, weekStart]);
+  }, [weekBlock, weekStartStr]);
 
-  // Desplazamiento vertical disparado desde los botones de AgendaHeader
-  useEffect(() => {
-    if (jumpTick === 0) return;
-    const container = verticalContainerRef.current;
-    if (!container) return;
+  const slotHeight = availabilityOnly ? SLOT_HEIGHT_COMPACT : SLOT_HEIGHT_NORMAL;
 
-    if (jumpToSpecialistId === "all") {
-      container.scrollTo({ top: 0, behavior: "smooth" });
-      return;
-    }
-
-    const rowEl = rowRefs.current[jumpToSpecialistId];
-    if (rowEl) {
-      const targetTop = Math.max(0, rowEl.offsetTop - 56);
-      container.scrollTo({ top: targetTop, behavior: "smooth" });
-    }
-  }, [jumpToSpecialistId, jumpTick]);
-
-  const visibleSpecialists = useMemo(() => {
-    if (!specialistFilter || specialistFilter.length === 0) return specialists;
-    return specialists.filter((s) => specialistFilter.includes(s.name));
-  }, [specialists, specialistFilter]);
-
-  const hours = useMemo(() => {
+  const hours: number[] = useMemo(() => {
     const list: number[] = [];
-    for (let h = START_HOUR; h < END_HOUR; h += SLOT_MINUTES / 60) list.push(h);
+    for (let h = START_HOUR; h < END_HOUR; h += SLOT_MINUTES / 60) {
+      list.push(h);
+    }
     return list;
   }, []);
 
-  const activeSlotHeight = availabilityOnly ? AVAILABILITY_SLOT_HEIGHT : SLOT_HEIGHT;
-  const totalSlotsHeight = hours.length * activeSlotHeight;
-  const gridCols = `${LABEL_COL_WIDTH}px repeat(${days.length}, minmax(${DAY_COL_WIDTH}px, 1fr))`;
+  const totalHeight = hours.length * slotHeight;
 
-  // Subir imagen de perfil y guardar URL en app_users.avatar_url
-  const handleUploadAvatar = async (spec: SpecialistRow, file?: File) => {
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      toast.error("Selecciona un archivo de imagen válido.");
-      return;
+  const nowMinutesFromStart = differenceInMinutes(
+    now,
+    new Date(now.getFullYear(), now.getMonth(), now.getDate(), START_HOUR, 0)
+  );
+  const safeNowMinutes = isNaN(nowMinutesFromStart) ? 0 : nowMinutesFromStart;
+  const nowTop = (safeNowMinutes / SLOT_MINUTES) * slotHeight;
+
+  // 5. Especialistas activas según el filtro del encabezado
+  const activeSpecialists = useMemo(() => {
+    if (!specialistFilter || specialistFilter.length === 0) {
+      return dbSpecialists;
     }
+    const normalizedFilterSet = new Set(specialistFilter.map(normalizeText));
+    const filtered = dbSpecialists.filter((sp) =>
+      normalizedFilterSet.has(normalizeText(sp.name))
+    );
+    return filtered.length > 0 ? filtered : dbSpecialists;
+  }, [dbSpecialists, specialistFilter]);
 
-    setUploadingId(spec.id);
-    try {
-      const ext = file.name.split(".").pop()?.toLowerCase() || "png";
-      const safeName = spec.name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
-      const filePath = `${safeName}_${Date.now()}.${ext}`;
+  const safeSpecialistCount = Math.max(1, activeSpecialists.length);
 
-      const { error: uploadError } = await supabase.storage
-        .from(STORAGE_BUCKET)
-        .upload(filePath, file, { upsert: true });
+  const specialistIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    activeSpecialists.forEach((sp, idx) => {
+      map.set(normalizeText(sp.name), idx);
+    });
+    return map;
+  }, [activeSpecialists]);
 
-      if (uploadError) {
-        throw new Error(uploadError.message);
-      }
-
-      const { data: publicUrlData } = supabase.storage
-        .from(STORAGE_BUCKET)
-        .getPublicUrl(filePath);
-
-      const publicUrl = publicUrlData?.publicUrl;
-      if (!publicUrl) {
-        throw new Error("No se pudo obtener la URL pública de la imagen.");
-      }
-
-      const { error: updateError } = await supabase
-        .from("app_users")
-        .update({ avatar_url: publicUrl })
-        .eq("id", spec.id);
-
-      if (updateError) {
-        throw new Error(updateError.message);
-      }
-
-      const updatedList = specialists.map((item) =>
-        item.id === spec.id ? { ...item, avatar_url: publicUrl } : item
-      );
-      setSpecialists(updatedList);
-      onSpecialistsLoaded?.(updatedList);
-      toast.success(`Foto actualizada para ${spec.name}`);
-    } catch (err: any) {
-      toast.error(`No se pudo guardar la imagen: ${err?.message || "error"}`);
-    } finally {
-      setUploadingId(null);
-    }
-  };
+  const gridTemplateColumns = `${TIME_COL_WIDTH}px repeat(${days.length}, minmax(${DAY_MIN_WIDTH}px, 1fr))`;
 
   return (
-    <div className="flex flex-col w-full font-sans antialiased">
-      {/* Contenedor horizontal continuo */}
-      <div ref={scrollRef} className="w-full overflow-x-auto pb-4">
+    <div
+      ref={scrollContainerRef}
+      className="w-full overflow-x-auto pb-4 font-sans antialiased scroll-smooth"
+    >
+      <div className="w-max min-w-full border border-gray-200 dark:border-gray-800 rounded-2xl bg-white dark:bg-gray-950 overflow-y-auto max-h-[calc(100vh-210px)]">
+        {/* ENCABEZADO PEGAJOSO */}
         <div
-          ref={verticalContainerRef}
-          className="w-max min-w-full rounded-2xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950 overflow-y-auto max-h-[calc(100vh-210px)] relative"
+          className="sticky top-0 z-30 grid border-b border-gray-200 bg-gray-50 dark:border-gray-800 dark:bg-gray-900 shadow-sm"
+          style={{
+            gridTemplateColumns,
+            minHeight: HEADER_HEIGHT,
+          }}
         >
-          {/* Encabezado de días */}
-          <div
-            className="sticky top-0 z-40 grid border-b-2 border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-900"
-            style={{ gridTemplateColumns: gridCols }}
-          >
-            <div className="sticky left-0 z-50 flex items-center justify-center border-r border-gray-200 dark:border-gray-800 bg-gray-100 dark:bg-gray-900 text-[10px] font-black uppercase text-gray-500">
-              Especialista
-            </div>
-            {days.map((day, idx) => {
-              const isToday = isSameDay(day, now);
-              return (
-                <div
-                  key={day.toISOString()}
-                  ref={(el) => {
-                    dayHeaderRefs.current[idx] = el;
-                  }}
-                  className={`flex items-center justify-center gap-1.5 py-2.5 border-r last:border-r-0 border-gray-200 dark:border-gray-800 ${
-                    idx === BLOCK2_START_DAY_INDEX ? "border-l-2 border-l-rose-400" : ""
-                  }`}
-                >
-                  <span className="text-[11px] font-bold uppercase text-gray-600 dark:text-gray-300">
+          <div className="sticky left-0 z-40 border-r border-gray-200 dark:border-gray-800 bg-gray-100 dark:bg-gray-900 flex items-center justify-center text-[10px] font-black text-gray-400">
+            HORA
+          </div>
+
+          {days.map((day, dayIdx) => {
+            const isToday = isSameDay(day, now);
+            return (
+              <div
+                key={day.toISOString()}
+                className={`flex flex-col border-r border-gray-300 dark:border-gray-800 last:border-r-0 bg-gray-50 dark:bg-gray-900 ${
+                  dayIdx === BLOCK2_START_DAY_INDEX
+                    ? "border-l-2 border-l-rose-400/70 dark:border-l-rose-500/60"
+                    : ""
+                }`}
+              >
+                <div className="flex flex-row items-center justify-center gap-1.5 py-2 border-b border-gray-200 dark:border-gray-700">
+                  <span className="text-[10px] sm:text-xs font-bold uppercase text-gray-600 dark:text-gray-400 truncate">
                     {format(day, "EEEE", { locale: es })}
                   </span>
-                  <span
-                    className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold ${
-                      isToday ? "bg-rose-500 text-white" : "text-gray-800 dark:text-gray-200"
+                  <div
+                    className={`flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded-full text-[10px] sm:text-xs font-bold ${
+                      isToday
+                        ? "bg-rose-500 text-white"
+                        : "text-gray-800 dark:text-gray-200"
                     }`}
                   >
                     {format(day, "dd")}
-                  </span>
+                  </div>
                 </div>
-              );
-            })}
-          </div>
 
-          {/* Filas horizontales con división marcada entre especialistas */}
-          <div className="relative z-10">
-            {visibleSpecialists.map((spec, specIdx) => {
-              const accentColor = spec.color || "#f43f5e";
-              return (
+                {/* Subcolumnas dinámicas cargadas desde app_users */}
                 <div
-                  key={spec.id}
-                  ref={(el) => {
-                    rowRefs.current[spec.id] = el;
-                  }}
-                  className={`grid ${specIdx > 0 ? "border-t-4" : ""}`}
+                  className="grid flex-1 w-full"
                   style={{
-                    gridTemplateColumns: gridCols,
-                    borderTopColor: specIdx > 0 ? accentColor : undefined,
+                    gridTemplateColumns: `repeat(${safeSpecialistCount}, minmax(0, 1fr))`,
                   }}
                 >
-                  {/* Columna fija izquierda: solo imagen + nombre */}
-                  <div className="sticky left-0 z-20 flex items-center justify-between gap-2 border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950 px-3 py-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      {spec.avatar_url ? (
-                        <img
-                          src={spec.avatar_url}
-                          alt={spec.name}
-                          className="h-9 w-9 rounded-full object-cover border-2 shrink-0"
-                          style={{ borderColor: accentColor }}
-                        />
-                      ) : (
-                        <div
-                          className="flex h-9 w-9 items-center justify-center rounded-full text-xs font-black text-white shrink-0"
-                          style={{ backgroundColor: accentColor }}
-                        >
-                          {getInitials(spec.name)}
-                        </div>
-                      )}
-                      <span className="text-xs font-extrabold text-gray-900 dark:text-gray-100 truncate">
-                        {spec.name}
-                      </span>
-                    </div>
-
-                    <input
-                      ref={(el) => {
-                        fileInputRefs.current[spec.id] = el;
-                      }}
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        handleUploadAvatar(spec, file);
-                        e.target.value = "";
-                      }}
-                    />
-
-                    <button
-                      type="button"
-                      disabled={uploadingId === spec.id}
-                      onClick={() => fileInputRefs.current[spec.id]?.click()}
-                      className="p-1.5 rounded-lg border border-gray-200 dark:border-gray-800 text-gray-500 hover:text-rose-500 hover:border-rose-300 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
-                      title={`Agregar o cambiar foto de ${spec.name}`}
+                  {activeSpecialists.map((sp) => (
+                    <div
+                      key={sp.id || sp.name}
+                      title={sp.name}
+                      className="flex items-center justify-center px-1 border-r last:border-r-0 border-gray-200 text-[9px] sm:text-[10px] font-bold text-gray-500 bg-white dark:bg-gray-800/50 dark:border-gray-700 dark:text-gray-300 truncate"
                     >
-                      {uploadingId === spec.id ? (
-                        <Loader2 size={14} className="animate-spin" />
-                      ) : (
-                        <Camera size={14} />
-                      )}
-                    </button>
-                  </div>
+                      {sp.shortTitle}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
 
-                  {/* Celdas Lunes a Domingo para esa especialista */}
-                  {days.map((day, dayIdx) => {
-                    const daySpecAppts = (appointments || []).filter(
-                      (a) =>
-                        a?.start &&
-                        isSameDay(a.start, day) &&
-                        a.raw?.especialista === spec.name
-                    );
+        {/* CUERPO PRINCIPAL DE LA REJILLA */}
+        <div
+          className="grid"
+          style={{
+            gridTemplateColumns,
+          }}
+        >
+          {/* Columna lateral de horas */}
+          <div className="sticky left-0 z-20 border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950">
+            <div className="relative" style={{ height: totalHeight }}>
+              {hours.map((h, i) => (
+                <div
+                  key={i}
+                  style={{ height: slotHeight }}
+                  className="flex items-start justify-end pr-2 pt-1 text-[10px] sm:text-xs font-medium text-gray-400 dark:text-gray-500"
+                >
+                  {format(
+                    new Date(0, 0, 0, Math.floor(h), (h % 1) * 60),
+                    "h:mm a"
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
 
-                    const dayStartRef = new Date(
-                      day.getFullYear(),
-                      day.getMonth(),
-                      day.getDate(),
-                      START_HOUR,
-                      0,
-                      0
-                    );
-                    const freeSlots = availabilityOnly
-                      ? buildFreeSlotsForDay(day, daySpecAppts)
-                      : [];
+          {/* Columnas por día (Lunes a Domingo) */}
+          {days.map((day, dayIdx) => {
+            const dayDateStr = format(day, "yyyy-MM-dd");
 
-                    return (
-                      <div
-                        key={`${spec.id}-${day.toISOString()}`}
-                        className={`relative border-r last:border-r-0 border-gray-200 dark:border-gray-800 ${
-                          dayIdx === BLOCK2_START_DAY_INDEX ? "border-l-2 border-l-rose-400" : ""
-                        }`}
-                        style={{ height: totalSlotsHeight }}
-                      >
-                        {availabilityOnly ? (
-                          /* MODO DISPONIBILIDAD: filas compactas y bloques libres clicables */
-                          <div className="relative h-full w-full p-0.5">
-                            {freeSlots.map((slot, idx) => {
-                              const minsFromStart = Math.max(
-                                0,
-                                Math.round(
-                                  (slot.start.getTime() - dayStartRef.getTime()) / 60000
-                                )
-                              );
-                              const top = (minsFromStart / SLOT_MINUTES) * activeSlotHeight;
-                              const height = Math.max(
-                                20,
-                                (slot.minutes / SLOT_MINUTES) * activeSlotHeight - 2
-                              );
+            const dayAppointments = (appointments || []).filter(
+              (a) =>
+                a?.start &&
+                a.start.getFullYear() === day.getFullYear() &&
+                a.start.getMonth() === day.getMonth() &&
+                a.start.getDate() === day.getDate() &&
+                specialistIndexMap.has(normalizeText(a.raw?.especialista))
+            );
 
-                              return (
-                                <button
-                                  key={idx}
-                                  type="button"
-                                  onClick={() =>
-                                    onCreateFromSlot?.({
-                                      especialista: spec.name,
-                                      start: slot.start,
-                                    })
-                                  }
-                                  style={{ top, height }}
-                                  className="absolute left-0.5 right-0.5 rounded-lg border border-dashed border-emerald-500/60 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 px-1.5 py-0.5 text-left transition-colors cursor-pointer flex items-center justify-between gap-1 overflow-hidden"
-                                >
-                                  <span className="text-[9px] font-black uppercase shrink-0">
-                                    Libre
-                                  </span>
-                                  <span className="text-[9px] font-semibold truncate">
-                                    {format(slot.start, "h:mm a")} – {format(slot.end, "h:mm a")}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          /* MODO NORMAL: slots clicables + tarjetas de citas */
-                          <>
-                            <div
-                              className="grid h-full"
-                              style={{ gridTemplateRows: `repeat(${hours.length}, minmax(0, 1fr))` }}
-                            >
-                              {hours.map((h, i) => {
-                                const slotStart = new Date(day);
-                                slotStart.setHours(Math.floor(h), (h % 1) * 60, 0, 0);
+            const activeBlockingAppts = dayAppointments.filter(
+              (a) => !isInactiveAppointment(a)
+            );
+
+            return (
+              <div
+                key={day.toISOString()}
+                ref={(el) => {
+                  dayRefs.current[dayIdx] = el;
+                }}
+                className={`relative border-r border-gray-200 dark:border-gray-800 last:border-r-0 bg-white dark:bg-gray-950 ${
+                  dayIdx === BLOCK2_START_DAY_INDEX
+                    ? "border-l-2 border-l-rose-400/70 dark:border-l-rose-500/60"
+                    : ""
+                }`}
+              >
+                {/* Cuadrícula de slots por especialista */}
+                <div
+                  className="absolute inset-0 z-0"
+                  style={{
+                    height: totalHeight,
+                    backgroundImage: `repeating-linear-gradient(to bottom, transparent, transparent ${
+                      slotHeight - 1
+                    }px, rgba(0,0,0,0.03) ${slotHeight}px)`,
+                  }}
+                >
+                  <div
+                    className="grid h-full"
+                    style={{
+                      gridTemplateColumns: `repeat(${safeSpecialistCount}, minmax(0, 1fr))`,
+                    }}
+                  >
+                    {activeSpecialists.map((sp) => {
+                      const spNorm = normalizeText(sp.name);
+                      const spBlockingAppts = activeBlockingAppts.filter(
+                        (a) => normalizeText(a.raw?.especialista) === spNorm
+                      );
+
+                      return (
+                        <div
+                          key={sp.id || sp.name}
+                          className="border-r border-gray-200/50 dark:border-gray-700/50 last:border-r-0"
+                        >
+                          {hours.map((h, idx) => {
+                            const slotStart = new Date(day);
+                            const slotHour = Math.floor(h);
+                            const slotMin = (h % 1) * 60;
+                            slotStart.setHours(slotHour, slotMin, 0, 0);
+
+                            const slotEnd = new Date(
+                              slotStart.getTime() + SLOT_MINUTES * 60_000
+                            );
+
+                            const startMinutesOfDay = slotHour * 60 + slotMin;
+                            const endMinutesOfDay =
+                              startMinutesOfDay + SLOT_MINUTES;
+
+                            // Revisamos si existe bloqueo en `specialist_overrides` para este día/hora
+                            const overrideBlock = getSlotOverrideBlock({
+                              overrides,
+                              specialist: sp,
+                              dateStr: dayDateStr,
+                              slotStartMin: startMinutesOfDay,
+                              slotEndMin: endMinutesOfDay,
+                              sedeFilter,
+                            });
+
+                            if (!availabilityOnly) {
+                              // MODO NORMAL
+                              if (SHOW_BLOCKS_IN_NORMAL_MODE && overrideBlock) {
                                 return (
                                   <div
-                                    key={i}
+                                    key={idx}
+                                    style={{ height: slotHeight }}
+                                    title={
+                                      overrideBlock.reason
+                                        ? `No disponible: ${overrideBlock.reason}`
+                                        : `Horario bloqueado (${sp.name})`
+                                    }
                                     onClick={() =>
                                       onCreateFromSlot?.({
-                                        especialista: spec.name,
+                                        especialista: sp.name,
                                         start: slotStart,
                                       })
                                     }
-                                    className="border-b border-gray-100 dark:border-gray-900 hover:bg-rose-50/40 dark:hover:bg-rose-950/20 cursor-pointer px-1.5 flex items-center text-[9px] text-gray-400"
-                                  >
-                                    {i % 2 === 0
-                                      ? format(new Date(0, 0, 0, Math.floor(h), 0), "h a")
-                                      : ""}
-                                  </div>
+                                    className="cursor-pointer bg-gray-100/60 dark:bg-gray-900/60 hover:bg-rose-50/50 dark:hover:bg-rose-950/20 transition-colors"
+                                  />
                                 );
-                              })}
-                            </div>
-
-                            {daySpecAppts.map((appt) => {
-                              const minsFromStart = Math.max(
-                                0,
-                                differenceInMinutes(appt.start, dayStartRef)
-                              );
-                              const durationMins = Math.max(
-                                30,
-                                differenceInMinutes(appt.end, appt.start) || 30
-                              );
-                              const top = (minsFromStart / SLOT_MINUTES) * activeSlotHeight;
-                              const height = (durationMins / SLOT_MINUTES) * activeSlotHeight;
+                              }
 
                               return (
-                                <AgendaEventCard
-                                  key={appt.id}
-                                  appointment={appt}
-                                  onViewDetails={onViewDetails}
-                                  style={{
-                                    top,
-                                    height: Math.max(28, height - 2),
-                                    left: 4,
-                                    right: 4,
-                                    backgroundColor: appt.bg_color || accentColor,
-                                  }}
+                                <div
+                                  key={idx}
+                                  className="cursor-pointer transition-colors hover:bg-rose-50/50 dark:hover:bg-rose-950/20"
+                                  style={{ height: slotHeight }}
+                                  onClick={() =>
+                                    onCreateFromSlot?.({
+                                      especialista: sp.name,
+                                      start: slotStart,
+                                    })
+                                  }
                                 />
                               );
-                            })}
-                          </>
-                        )}
-                      </div>
-                    );
-                  })}
+                            }
+
+                            // MODO DISPONIBILIDAD:
+                            // 1) ¿Hay cita activa?
+                            const isOccupiedByActiveAppt = spBlockingAppts.some(
+                              (appt) =>
+                                slotStart < appt.end && appt.start < slotEnd
+                            );
+
+                            // 2) ¿Está dentro del horario laboral (incluyendo 6:00 PM si fin = 18:00)?
+                            const isOpenInSchedule = isWithinSpecialistSchedule(
+                              sp.horario_semanal || null,
+                              day,
+                              startMinutesOfDay
+                            );
+
+                            // 3) ¿Está libre de citas, dentro de horario y SIN bloqueo en specialist_overrides?
+                            const isSlotFree =
+                              !isOccupiedByActiveAppt &&
+                              isOpenInSchedule &&
+                              !overrideBlock;
+
+                            if (!isSlotFree) {
+                              let label = "—";
+                              if (overrideBlock) {
+                                label =
+                                  normalizeText(overrideBlock.type) === "blocked"
+                                    ? "Bloq."
+                                    : overrideBlock.sede || "Otra sede";
+                              } else if (isOccupiedByActiveAppt) {
+                                label = "Ocupado";
+                              }
+
+                              return (
+                                <div
+                                  key={idx}
+                                  style={{ height: slotHeight }}
+                                  title={
+                                    overrideBlock?.reason
+                                      ? `Bloqueado: ${overrideBlock.reason}`
+                                      : undefined
+                                  }
+                                  className="bg-gray-100/75 dark:bg-gray-900/75 px-1 flex items-center justify-center select-none"
+                                >
+                                  <span className="text-[8px] font-semibold text-gray-300 dark:text-gray-600 truncate">
+                                    {label}
+                                  </span>
+                                </div>
+                              );
+                            }
+
+                            // Bloque LIBRE (llega hasta las 6:00 PM si su cierre es 18:00)
+                            return (
+                              <div
+                                key={idx}
+                                style={{ height: slotHeight }}
+                                onClick={() =>
+                                  onCreateFromSlot?.({
+                                    especialista: sp.name,
+                                    start: slotStart,
+                                  })
+                                }
+                                title={`Disponible con ${sp.name} a las ${format(
+                                  slotStart,
+                                  "h:mm a"
+                                )}`}
+                                className="p-0.5 cursor-pointer group flex items-center justify-center"
+                              >
+                                <div className="w-full h-full rounded-md border border-emerald-200/80 dark:border-emerald-800/60 bg-emerald-50/80 dark:bg-emerald-950/35 group-hover:bg-emerald-500 group-hover:border-emerald-500 transition-colors flex items-center justify-center px-1">
+                                  <span className="text-[9px] font-bold text-emerald-700 dark:text-emerald-300 group-hover:text-white truncate">
+                                    {format(slotStart, "h:mm")}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              );
-            })}
-          </div>
+
+                {/* Línea de hora actual */}
+                {isSameDay(day, now) &&
+                  nowTop > 0 &&
+                  nowTop <= totalHeight &&
+                  !isNaN(nowTop) && (
+                    <div
+                      className="absolute left-0 right-0 z-15 flex items-center pointer-events-none"
+                      style={{
+                        top: nowTop,
+                        transform: "translateY(-1px)",
+                      }}
+                    >
+                      <div className="h-0.5 w-full bg-rose-500" />
+                      <div className="-ml-1 h-2 w-2 rounded-full bg-rose-500" />
+                    </div>
+                  )}
+
+                {/* Tarjetas de citas (ocultas en Modo Disponibilidad) */}
+                {!availabilityOnly && (
+                  <div
+                    className="relative z-10 pointer-events-none"
+                    style={{ height: totalHeight }}
+                  >
+                    {dayAppointments.map((appt) => {
+                      const rawMinutes = differenceInMinutes(
+                        appt.start,
+                        new Date(
+                          appt.start.getFullYear(),
+                          appt.start.getMonth(),
+                          appt.start.getDate(),
+                          START_HOUR,
+                          0
+                        )
+                      );
+                      const minutesFromStart = isNaN(rawMinutes)
+                        ? 0
+                        : rawMinutes;
+
+                      const calculatedTop =
+                        (minutesFromStart / SLOT_MINUTES) * slotHeight +
+                        VISUAL_GAP / 2;
+                      const top = isNaN(calculatedTop) ? 0 : calculatedTop;
+
+                      const rawDuration = differenceInMinutes(
+                        appt.end,
+                        appt.start
+                      );
+                      const durationMinutes =
+                        isNaN(rawDuration) || rawDuration <= 0
+                          ? 30
+                          : rawDuration;
+
+                      const calculatedHeight =
+                        (durationMinutes / SLOT_MINUTES) * slotHeight -
+                        VISUAL_GAP;
+                      const height = isNaN(calculatedHeight)
+                        ? slotHeight
+                        : calculatedHeight;
+
+                      const apptIsInactive = isInactiveAppointment(appt);
+                      const apptSpecNorm = normalizeText(appt.raw?.especialista);
+
+                      const collidingAppts = dayAppointments
+                        .filter(
+                          (a) =>
+                            normalizeText(a.raw?.especialista) === apptSpecNorm
+                        )
+                        .filter((a) => appt.start < a.end && a.start < appt.end)
+                        .sort((a, b) => {
+                          const aInact = isInactiveAppointment(a);
+                          const bInact = isInactiveAppointment(b);
+                          if (aInact !== bInact) return aInact ? -1 : 1;
+                          return a.start.getTime() - b.start.getTime();
+                        });
+
+                      const collisionIndex = Math.max(
+                        0,
+                        collidingAppts.findIndex((a) => a.id === appt.id)
+                      );
+                      const totalCollisions = Math.max(
+                        1,
+                        collidingAppts.length
+                      );
+
+                      const specialistIndex =
+                        specialistIndexMap.get(apptSpecNorm) ?? 0;
+
+                      const baseWidth = 100 / safeSpecialistCount;
+                      const leftBase = specialistIndex * baseWidth;
+
+                      const cardWidthPercent =
+                        totalCollisions > 1
+                          ? baseWidth * 0.68
+                          : baseWidth * 0.96;
+
+                      const offsetShift =
+                        totalCollisions > 1
+                          ? Math.min(
+                              collisionIndex * (baseWidth * 0.15),
+                              baseWidth * 0.28
+                            )
+                          : 0;
+
+                      const itemLeft = leftBase + offsetShift;
+
+                      return (
+                        <div
+                          key={appt.id}
+                          className={`absolute pointer-events-auto transition-all duration-200 ${
+                            apptIsInactive
+                              ? "hover:z-10"
+                              : "hover:z-25 hover:scale-[1.02]"
+                          }`}
+                          style={{
+                            top,
+                            height,
+                            width: `${cardWidthPercent}%`,
+                            left: `calc(${itemLeft}% + 2px)`,
+                            maxWidth: `calc(${baseWidth}% - 4px)`,
+                            zIndex: apptIsInactive ? 1 : 5 + collisionIndex,
+                          }}
+                        >
+                          <AgendaEventCard
+                            appointment={appt}
+                            onViewDetails={onViewDetails}
+                            style={{
+                              top: 0,
+                              height: "100%",
+                              width: "100%",
+                              left: 0,
+                              backgroundColor: appt.bg_color || "#f43f5e",
+                              boxShadow:
+                                totalCollisions > 1
+                                  ? "-3px 4px 10px rgba(0,0,0,0.2)"
+                                  : "none",
+                            }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>
