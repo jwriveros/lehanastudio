@@ -11,6 +11,7 @@ import { es } from "date-fns/locale";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import AgendaEventCard from "./AgendaEventCard";
+import type { SpecialistQuickItem } from "./AgendaHeader";
 import type { CalendarAppointment } from "./types";
 
 /* =========================
@@ -25,10 +26,12 @@ type TooltipInfo = {
 };
 
 interface SpecialistRow {
-  id?: string;
+  id: string;
   name: string;
   shortTitle: string;
-  horario_semanal?: any;
+  avatar_url?: string | null;
+  color?: string | null;
+  horario_semanal?: Record<string, any> | null;
 }
 
 interface SpecialistOverrideRow {
@@ -43,6 +46,33 @@ interface SpecialistOverrideRow {
   sede?: string | null;
 }
 
+/**
+ * Propiedades exactas sincronizadas con `components/agenda/AgendaLayout.tsx`
+ */
+export interface WeeklyAgendaGridProps {
+  appointments: CalendarAppointment[];
+  currentDate: Date;
+  tooltip?: TooltipInfo;
+  onViewDetails?: (appt: CalendarAppointment) => void;
+  onCreateFromSlot?: (data: { especialista: string; start: Date }) => void;
+  specialistFilter?: string[];
+  locationFilter?: string[];
+  sedeFilter?: string;
+  weekBlock?: "block1" | "block2";
+  onSpecialistsLoaded?: (specialists: SpecialistQuickItem[]) => void;
+  jumpToSpecialistId?: string | null;
+  jumpTick?: number;
+  availabilityOnly?: boolean;
+  specialists?: Array<{
+    id?: string;
+    name: string;
+    role?: string;
+    avatar_url?: string | null;
+    color?: string | null;
+    horario_semanal?: any;
+  }>;
+}
+
 /* =========================
    CONFIGURACIÓN DE LA REJILLA
    (Conserva medidas visuales originales)
@@ -55,23 +85,24 @@ const SLOT_HEIGHT_COMPACT = 34;
 const HEADER_HEIGHT = 72;
 const VISUAL_GAP = 2;
 const TIME_COL_WIDTH = 64;
-const DAY_MIN_WIDTH = 340; // Ancho original conservado por día
-const BLOCK2_START_DAY_INDEX = 4; // Viernes (0=Lun .. 4=Vie)
+const DAY_MIN_WIDTH = 340; // Ancho original por día conservado
+const BLOCK2_START_DAY_INDEX = 4; // Viernes (0=Lun, 1=Mar, 2=Mié, 3=Jue, 4=Vie)
 
-// Última hora máxima permitida para mostrar disponibilidad (18 * 60 = 6:00 PM inclusive)
+// Tope máximo para último turno disponible: 6:00 PM (18 * 60 = 1080 min) inclusive
 const MAX_LAST_SLOT_MINUTES = 18 * 60;
-const DEFAULT_OPEN_MINUTES = 9 * 60; // 9:00 AM por defecto si no hay inicio explícito
+const DEFAULT_OPEN_MINUTES = 9 * 60;
 
-// Respeta horario_semanal de app_users en Modo Disponibilidad
 const RESPECT_WEEKLY_SCHEDULE_IN_AVAILABILITY = true;
-
-// Si es true, sombrea sutilmente los bloqueos de specialist_overrides también en vista normal
 const SHOW_BLOCKS_IN_NORMAL_MODE = true;
 
+// Resaltado visual temporal cuando se pulsa un botón rápido de especialista en AgendaHeader
+const HIGHLIGHT_JUMPED_SPECIALIST = true;
+const HIGHLIGHT_DURATION_MS = 3500;
+
 const FALLBACK_SPECIALISTS: SpecialistRow[] = [
-  { name: "Leslie Gutierrez", shortTitle: "Leslie" },
-  { name: "Nary Cabrales", shortTitle: "Nary" },
-  { name: "Andrea Garcia", shortTitle: "Andrea" },
+  { id: "fallback-leslie", name: "Leslie Gutierrez", shortTitle: "Leslie" },
+  { id: "fallback-nary", name: "Nary Cabrales", shortTitle: "Nary" },
+  { id: "fallback-andrea", name: "Andrea Garcia", shortTitle: "Andrea" },
 ];
 
 const DAYS_KEYS_ES = [
@@ -96,6 +127,9 @@ function normalizeText(value: unknown): string {
     .trim();
 }
 
+/**
+ * Genera el nombre corto para el encabezado de la subcolumna (ej. "Leslie", "Yuce", "Nary").
+ */
 function getShortSpecialistTitle(fullName: string): string {
   const clean = String(fullName || "").trim();
   if (!clean) return "Esp.";
@@ -106,6 +140,9 @@ function getShortSpecialistTitle(fullName: string): string {
   return firstWord.length > 9 ? `${firstWord.slice(0, 8)}.` : firstWord;
 }
 
+/**
+ * Las citas canceladas, anuladas o con inasistencia NO bloquean disponibilidad.
+ */
 function isInactiveAppointment(item: CalendarAppointment): boolean {
   const st = normalizeText(item.raw?.estado);
   return (
@@ -115,6 +152,10 @@ function isInactiveAppointment(item: CalendarAppointment): boolean {
   );
 }
 
+/**
+ * Desempaqueta de forma segura el JSON `horario_semanal` de `app_users`
+ * incluso cuando está doblemente escapado como string en la base de datos.
+ */
 function safeParseSchedule(rawSchedule: any): Record<string, any> | null {
   if (!rawSchedule) return null;
   let current = rawSchedule;
@@ -141,7 +182,7 @@ function safeParseSchedule(rawSchedule: any): Record<string, any> | null {
 }
 
 /**
- * Convierte cadenas "HH:mm" o "HH:mm:ss" (ej. "18:00" o "19:00:00") a minutos del día.
+ * Convierte horas "HH:mm" o "HH:mm:ss" a minutos desde medianoche.
  */
 function timeStrToMinutes(timeStr?: string | null, fallback = 0): number {
   if (!timeStr) return fallback;
@@ -154,16 +195,14 @@ function timeStrToMinutes(timeStr?: string | null, fallback = 0): number {
 }
 
 /**
- * Evalúa si la HORA DE INICIO del slot está dentro del horario de la especialista,
- * incluyendo la hora exacta de cierre (ej. si fin = "18:00", las 6:00 PM SÍ entra)
- * y respetando el tope máximo general de las 6:00 PM (MAX_LAST_SLOT_MINUTES).
+ * Verifica si la hora de inicio del bloque cae dentro de la jornada abierta de la especialista,
+ * permitiendo el turno exacto de cierre (ej. 6:00 PM cuando `fin` es "18:00").
  */
 function isWithinSpecialistSchedule(
   scheduleObj: Record<string, any> | null,
   dayDate: Date,
   slotStartMinutes: number
 ): boolean {
-  // Nunca mostrar disponibilidad más allá del tope máximo configurado (6:00 PM)
   if (slotStartMinutes > MAX_LAST_SLOT_MINUTES) return false;
 
   if (!RESPECT_WEEKLY_SCHEDULE_IN_AVAILABILITY || !scheduleObj) {
@@ -185,13 +224,11 @@ function isWithinSpecialistSchedule(
   const rawCloseMin = timeStrToMinutes(dayConfig.fin, MAX_LAST_SLOT_MINUTES);
   const effectiveCloseMin = Math.min(rawCloseMin, MAX_LAST_SLOT_MINUTES);
 
-  // `<=` permite que si el cierre es 18:00 (6:00 PM), aparezca disponible el turno de las 6:00 PM
   return slotStartMinutes >= openMin && slotStartMinutes <= effectiveCloseMin;
 }
 
 /**
- * Verifica si un bloque de tiempo está bloqueado en `specialist_overrides`
- * (ya sea por `type === "blocked"` o por estar asignada a otra sede distinta).
+ * Busca si existe un bloqueo o cambio de sede en `specialist_overrides` para ese día y rango horario.
  */
 function getSlotOverrideBlock(params: {
   overrides: SpecialistOverrideRow[];
@@ -199,17 +236,23 @@ function getSlotOverrideBlock(params: {
   dateStr: string;
   slotStartMin: number;
   slotEndMin: number;
-  sedeFilter?: string;
+  activeSedes?: string[];
 }): SpecialistOverrideRow | null {
-  const { overrides, specialist, dateStr, slotStartMin, slotEndMin, sedeFilter } =
-    params;
+  const {
+    overrides,
+    specialist,
+    dateStr,
+    slotStartMin,
+    slotEndMin,
+    activeSedes = [],
+  } = params;
+
   if (!overrides || overrides.length === 0) return null;
 
   const spNorm = normalizeText(specialist.name);
-  const activeSedeNorm =
-    sedeFilter && normalizeText(sedeFilter) !== "todas"
-      ? normalizeText(sedeFilter)
-      : "";
+  const normalizedSedes = activeSedes
+    .map(normalizeText)
+    .filter((s) => s && s !== "todas");
 
   for (const rule of overrides) {
     if (rule.date !== dateStr) continue;
@@ -225,23 +268,20 @@ function getSlotOverrideBlock(params: {
     const bStartMin = timeStrToMinutes(rule.start_time, 0);
     const bEndMin = timeStrToMinutes(rule.end_time, 24 * 60);
 
-    // Hay solapamiento si el inicio del slot es menor al fin del bloqueo y el fin del slot es mayor al inicio
     const overlapsTime = slotStartMin < bEndMin && slotEndMin > bStartMin;
     if (!overlapsTime) continue;
 
     const ruleType = normalizeText(rule.type);
 
-    // 1. Bloqueo directo de agenda (ej. festivos, permisos, horas no disponibles)
     if (ruleType === "blocked") {
       return rule;
     }
 
-    // 2. Si hay filtro de sede activo y la especialista fue asignada a OTRA sede en ese horario
     if (
-      activeSedeNorm &&
+      normalizedSedes.length > 0 &&
       ruleType === "assigned_sede" &&
       rule.sede &&
-      normalizeText(rule.sede) !== activeSedeNorm
+      !normalizedSedes.includes(normalizeText(rule.sede))
     ) {
       return rule;
     }
@@ -256,84 +296,137 @@ function getSlotOverrideBlock(params: {
 export default function WeeklyAgendaGrid({
   appointments = [],
   currentDate = new Date(),
-  tooltip,
   onViewDetails,
   onCreateFromSlot,
   specialistFilter = [],
+  locationFilter = [],
   sedeFilter,
   weekBlock = "block1",
+  onSpecialistsLoaded,
+  jumpToSpecialistId = "all",
+  jumpTick = 0,
   availabilityOnly = false,
   specialists: externalSpecialists,
-}: {
-  appointments: CalendarAppointment[];
-  currentDate: Date;
-  tooltip?: TooltipInfo;
-  onViewDetails?: (appt: CalendarAppointment) => void;
-  onCreateFromSlot?: (data: { especialista: string; start: Date }) => void;
-  specialistFilter?: string[];
-  sedeFilter?: string;
-  weekBlock?: "block1" | "block2";
-  availabilityOnly?: boolean;
-  specialists?: Array<{ id?: string; name: string; role?: string; horario_semanal?: any }>;
-}) {
+}: WeeklyAgendaGridProps) {
   const [now, setNow] = useState<Date>(() => new Date());
   const [dbSpecialists, setDbSpecialists] =
     useState<SpecialistRow[]>(FALLBACK_SPECIALISTS);
   const [overrides, setOverrides] = useState<SpecialistOverrideRow[]>([]);
+  const [highlightedSpecToken, setHighlightedSpecToken] = useState<string | null>(
+    null
+  );
+
+  // Unificamos filtro de sede si viene como arreglo (`locationFilter`) o string (`sedeFilter`)
+  const effectiveSedes = useMemo(() => {
+    if (Array.isArray(locationFilter) && locationFilter.length > 0) {
+      return locationFilter;
+    }
+    return sedeFilter ? [sedeFilter] : [];
+  }, [locationFilter, sedeFilter]);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const dayRefs = useRef<Array<HTMLDivElement | null>>([]);
   const hasMountedRef = useRef(false);
 
-  // 1. Reloj para indicador de hora actual
+  // Referencia estable para no re-ejecutar el fetch de Supabase si el padre recrea el callback
+  const onSpecialistsLoadedRef = useRef(onSpecialistsLoaded);
+  useEffect(() => {
+    onSpecialistsLoadedRef.current = onSpecialistsLoaded;
+  }, [onSpecialistsLoaded]);
+
+  // 1. Actualización por minuto de la línea de hora actual
   useEffect(() => {
     const interval = setInterval(() => setNow(new Date()), 60_000);
     return () => clearInterval(interval);
   }, []);
 
-  // 2. Carga dinámica de especialistas desde `app_users`
+  // 2. Resaltado de subcolumna cuando el usuario pulsa una especialista rápida en AgendaHeader
+  useEffect(() => {
+    if (
+      !jumpToSpecialistId ||
+      normalizeText(jumpToSpecialistId) === "all" ||
+      jumpTick === 0
+    ) {
+      setHighlightedSpecToken(null);
+      return;
+    }
+
+    const cleanTarget = String(jumpToSpecialistId).trim();
+    if (!cleanTarget || !HIGHLIGHT_JUMPED_SPECIALIST) return;
+
+    setHighlightedSpecToken(cleanTarget);
+
+    const timer = setTimeout(() => {
+      setHighlightedSpecToken(null);
+    }, HIGHLIGHT_DURATION_MS);
+
+    return () => clearTimeout(timer);
+  }, [jumpToSpecialistId, jumpTick]);
+
+  // 3. Carga dinámica de especialistas desde `app_users` y sincronización con `AgendaHeader`
   useEffect(() => {
     let isMounted = true;
 
     async function loadSpecialists() {
-      // Aunque recibamos externalSpecialists sin horario_semanal, consultamos app_users
-      // para asegurarnos de tener siempre `id` y `horario_semanal` actualizados.
       const { data, error } = await supabase
         .from("app_users")
-        .select("id, name, role, horario_semanal")
+        .select("id, name, role, avatar_url, color, horario_semanal")
         .eq("role", "ESPECIALISTA")
         .order("name", { ascending: true });
 
       if (!isMounted) return;
 
       if (!error && data && data.length > 0) {
-        const mapped: SpecialistRow[] = data
-          .filter((row) => row.name && String(row.name).trim().length > 0)
-          .map((row) => ({
-            id: row.id,
-            name: String(row.name).trim(),
-            shortTitle: getShortSpecialistTitle(String(row.name)),
+        const cleanRows = data.filter(
+          (row) => row.name && String(row.name).trim().length > 0
+        );
+
+        const mapped: SpecialistRow[] = cleanRows.map((row) => {
+          const cleanName = String(row.name).trim();
+          return {
+            id: String(row.id),
+            name: cleanName,
+            shortTitle: getShortSpecialistTitle(cleanName),
+            avatar_url: row.avatar_url ?? null,
+            color: row.color ?? null,
             horario_semanal: safeParseSchedule(row.horario_semanal),
-          }));
+          };
+        });
 
         if (mapped.length > 0) {
           setDbSpecialists(mapped);
+
+          // Enviamos la lista compatible con `SpecialistQuickItem[]` hacia AgendaLayout -> AgendaHeader
+          const quickListPayload = mapped.map((sp) => ({
+            id: sp.id,
+            name: sp.name,
+            shortName: sp.shortTitle,
+            avatar_url: sp.avatar_url ?? null,
+            color: sp.color ?? null,
+          })) as unknown as SpecialistQuickItem[];
+
+          onSpecialistsLoadedRef.current?.(quickListPayload);
           return;
         }
       }
 
-      // Respaldo si el padre envió especialistas y falló la red
       if (Array.isArray(externalSpecialists) && externalSpecialists.length > 0) {
-        const mapped = externalSpecialists
+        const mapped: SpecialistRow[] = externalSpecialists
           .filter(
             (u) => !u.role || String(u.role).toUpperCase() === "ESPECIALISTA"
           )
-          .map((u) => ({
-            id: u.id,
-            name: u.name,
-            shortTitle: getShortSpecialistTitle(u.name),
-            horario_semanal: safeParseSchedule(u.horario_semanal),
-          }));
+          .map((u, index) => {
+            const cleanName = String(u.name || "").trim();
+            return {
+              id: u.id ? String(u.id) : `ext-${index}`,
+              name: cleanName,
+              shortTitle: getShortSpecialistTitle(cleanName),
+              avatar_url: u.avatar_url ?? null,
+              color: u.color ?? null,
+              horario_semanal: safeParseSchedule(u.horario_semanal),
+            };
+          });
+
         if (mapped.length > 0) setDbSpecialists(mapped);
       }
     }
@@ -359,7 +452,7 @@ export default function WeeklyAgendaGrid({
   const weekStartStr = format(days[0], "yyyy-MM-dd");
   const weekEndStr = format(days[6], "yyyy-MM-dd");
 
-  // 3. Carga automática de bloqueos y novedades (`specialist_overrides`) para la semana visible
+  // 4. Consulta de bloqueos y novedades (`specialist_overrides`) para la semana actual
   useEffect(() => {
     let isMounted = true;
 
@@ -385,7 +478,7 @@ export default function WeeklyAgendaGrid({
     };
   }, [weekStartStr, weekEndStr, appointments]);
 
-  // 4. Desplazamiento horizontal rápido entre Lunes-Jueves (block1) y Viernes-Domingo (block2)
+  // 5. Desplazamiento horizontal entre Lunes-Jueves (block1) y Viernes-Domingo (block2)
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -424,7 +517,7 @@ export default function WeeklyAgendaGrid({
   const safeNowMinutes = isNaN(nowMinutesFromStart) ? 0 : nowMinutesFromStart;
   const nowTop = (safeNowMinutes / SLOT_MINUTES) * slotHeight;
 
-  // 5. Especialistas activas según el filtro del encabezado
+  // 6. Filtrado de especialistas activas según `specialistFilter`
   const activeSpecialists = useMemo(() => {
     if (!specialistFilter || specialistFilter.length === 0) {
       return dbSpecialists;
@@ -445,6 +538,12 @@ export default function WeeklyAgendaGrid({
     });
     return map;
   }, [activeSpecialists]);
+
+  const isSpecialistHighlighted = (sp: SpecialistRow): boolean => {
+    if (!highlightedSpecToken) return false;
+    if (String(sp.id) === highlightedSpecToken) return true;
+    return normalizeText(sp.name) === normalizeText(highlightedSpecToken);
+  };
 
   const gridTemplateColumns = `${TIME_COL_WIDTH}px repeat(${days.length}, minmax(${DAY_MIN_WIDTH}px, 1fr))`;
 
@@ -477,6 +576,7 @@ export default function WeeklyAgendaGrid({
                     : ""
                 }`}
               >
+                {/* Nombre y número del día */}
                 <div className="flex flex-row items-center justify-center gap-1.5 py-2 border-b border-gray-200 dark:border-gray-700">
                   <span className="text-[10px] sm:text-xs font-bold uppercase text-gray-600 dark:text-gray-400 truncate">
                     {format(day, "EEEE", { locale: es })}
@@ -492,22 +592,29 @@ export default function WeeklyAgendaGrid({
                   </div>
                 </div>
 
-                {/* Subcolumnas dinámicas cargadas desde app_users */}
+                {/* Subcolumnas dinámicas de Especialistas desde app_users */}
                 <div
                   className="grid flex-1 w-full"
                   style={{
                     gridTemplateColumns: `repeat(${safeSpecialistCount}, minmax(0, 1fr))`,
                   }}
                 >
-                  {activeSpecialists.map((sp) => (
-                    <div
-                      key={sp.id || sp.name}
-                      title={sp.name}
-                      className="flex items-center justify-center px-1 border-r last:border-r-0 border-gray-200 text-[9px] sm:text-[10px] font-bold text-gray-500 bg-white dark:bg-gray-800/50 dark:border-gray-700 dark:text-gray-300 truncate"
-                    >
-                      {sp.shortTitle}
-                    </div>
-                  ))}
+                  {activeSpecialists.map((sp) => {
+                    const highlighted = isSpecialistHighlighted(sp);
+                    return (
+                      <div
+                        key={sp.id}
+                        title={sp.name}
+                        className={`flex items-center justify-center px-1 border-r last:border-r-0 border-gray-200 dark:border-gray-700 text-[9px] sm:text-[10px] font-bold truncate transition-colors duration-300 ${
+                          highlighted
+                            ? "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                            : "text-gray-500 bg-white dark:bg-gray-800/50 dark:text-gray-300"
+                        }`}
+                      >
+                        {sp.shortTitle}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -586,14 +693,17 @@ export default function WeeklyAgendaGrid({
                   >
                     {activeSpecialists.map((sp) => {
                       const spNorm = normalizeText(sp.name);
+                      const highlighted = isSpecialistHighlighted(sp);
                       const spBlockingAppts = activeBlockingAppts.filter(
                         (a) => normalizeText(a.raw?.especialista) === spNorm
                       );
 
                       return (
                         <div
-                          key={sp.id || sp.name}
-                          className="border-r border-gray-200/50 dark:border-gray-700/50 last:border-r-0"
+                          key={sp.id}
+                          className={`border-r border-gray-200/50 dark:border-gray-700/50 last:border-r-0 transition-colors duration-300 ${
+                            highlighted ? "bg-rose-50/35 dark:bg-rose-950/15" : ""
+                          }`}
                         >
                           {hours.map((h, idx) => {
                             const slotStart = new Date(day);
@@ -609,18 +719,16 @@ export default function WeeklyAgendaGrid({
                             const endMinutesOfDay =
                               startMinutesOfDay + SLOT_MINUTES;
 
-                            // Revisamos si existe bloqueo en `specialist_overrides` para este día/hora
                             const overrideBlock = getSlotOverrideBlock({
                               overrides,
                               specialist: sp,
                               dateStr: dayDateStr,
                               slotStartMin: startMinutesOfDay,
                               slotEndMin: endMinutesOfDay,
-                              sedeFilter,
+                              activeSedes: effectiveSedes,
                             });
 
                             if (!availabilityOnly) {
-                              // MODO NORMAL
                               if (SHOW_BLOCKS_IN_NORMAL_MODE && overrideBlock) {
                                 return (
                                   <div
@@ -637,7 +745,11 @@ export default function WeeklyAgendaGrid({
                                         start: slotStart,
                                       })
                                     }
-                                    className="cursor-pointer bg-gray-100/60 dark:bg-gray-900/60 hover:bg-rose-50/50 dark:hover:bg-rose-950/20 transition-colors"
+                                    className={`bg-gray-100/60 dark:bg-gray-900/60 transition-colors ${
+                                      onCreateFromSlot
+                                        ? "cursor-pointer hover:bg-rose-50/50 dark:hover:bg-rose-950/20"
+                                        : ""
+                                    }`}
                                   />
                                 );
                               }
@@ -645,7 +757,11 @@ export default function WeeklyAgendaGrid({
                               return (
                                 <div
                                   key={idx}
-                                  className="cursor-pointer transition-colors hover:bg-rose-50/50 dark:hover:bg-rose-950/20"
+                                  className={`transition-colors ${
+                                    onCreateFromSlot
+                                      ? "cursor-pointer hover:bg-rose-50/50 dark:hover:bg-rose-950/20"
+                                      : ""
+                                  }`}
                                   style={{ height: slotHeight }}
                                   onClick={() =>
                                     onCreateFromSlot?.({
@@ -657,21 +773,18 @@ export default function WeeklyAgendaGrid({
                               );
                             }
 
-                            // MODO DISPONIBILIDAD:
-                            // 1) ¿Hay cita activa?
+                            // MODO DISPONIBILIDAD
                             const isOccupiedByActiveAppt = spBlockingAppts.some(
                               (appt) =>
                                 slotStart < appt.end && appt.start < slotEnd
                             );
 
-                            // 2) ¿Está dentro del horario laboral (incluyendo 6:00 PM si fin = 18:00)?
                             const isOpenInSchedule = isWithinSpecialistSchedule(
                               sp.horario_semanal || null,
                               day,
                               startMinutesOfDay
                             );
 
-                            // 3) ¿Está libre de citas, dentro de horario y SIN bloqueo en specialist_overrides?
                             const isSlotFree =
                               !isOccupiedByActiveAppt &&
                               isOpenInSchedule &&
@@ -706,7 +819,6 @@ export default function WeeklyAgendaGrid({
                               );
                             }
 
-                            // Bloque LIBRE (llega hasta las 6:00 PM si su cierre es 18:00)
                             return (
                               <div
                                 key={idx}
@@ -721,7 +833,9 @@ export default function WeeklyAgendaGrid({
                                   slotStart,
                                   "h:mm a"
                                 )}`}
-                                className="p-0.5 cursor-pointer group flex items-center justify-center"
+                                className={`p-0.5 group flex items-center justify-center ${
+                                  onCreateFromSlot ? "cursor-pointer" : ""
+                                }`}
                               >
                                 <div className="w-full h-full rounded-md border border-emerald-200/80 dark:border-emerald-800/60 bg-emerald-50/80 dark:bg-emerald-950/35 group-hover:bg-emerald-500 group-hover:border-emerald-500 transition-colors flex items-center justify-center px-1">
                                   <span className="text-[9px] font-bold text-emerald-700 dark:text-emerald-300 group-hover:text-white truncate">
